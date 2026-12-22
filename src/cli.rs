@@ -10,7 +10,10 @@ use crate::error::{Error, Result, exit_code};
 use crate::init::{self, ManifestFormat};
 use crate::ir::{ProvenanceLog, ResolvedConfig};
 use crate::secrets::ResolverRegistry;
-use crate::sync::{collect_planned_files, execute_rollback, list_generations, run_apply, run_diff};
+use crate::sync::{
+    HarvestStrategy, collect_planned_files, execute_rollback, list_generations, run_apply,
+    run_diff, run_harvest,
+};
 
 /// Top-level CLI entrypoint for `agent-dots`.
 #[derive(Debug, Parser)]
@@ -111,6 +114,9 @@ pub enum Command {
 
     /// Restore live files from a recorded XDG generation manifest.
     Rollback(RollbackArgs),
+
+    /// Inspect local drift and optionally emit a clean overlay manifest.
+    Harvest(HarvestArgs),
 }
 
 /// Arguments for `agent-dots init`.
@@ -179,6 +185,22 @@ pub struct RollbackArgs {
     /// Remove created files even if modified after apply.
     #[arg(long)]
     pub force: bool,
+}
+
+/// Arguments for `agent-dots harvest`.
+#[derive(Debug, Args)]
+pub struct HarvestArgs {
+    /// Report harvestable drift without writing an overlay file (default when --write-overlay is omitted).
+    #[arg(long)]
+    pub dry_run: bool,
+
+    /// Write harvested non-secret changes to an overlay manifest (TOML, YAML, or JSON).
+    #[arg(long, value_name = "PATH")]
+    pub write_overlay: Option<PathBuf>,
+
+    /// Conflict-resolution strategy for files in three-way conflict.
+    #[arg(long, value_enum, default_value_t = HarvestStrategy::Merge)]
+    pub strategy: HarvestStrategy,
 }
 
 #[derive(Debug, Serialize)]
@@ -533,6 +555,87 @@ pub fn execute<W: Write>(cli: Cli, out: &mut W) -> Result<()> {
                     path: PathBuf::from("<stdout>"),
                     source,
                 })?;
+            }
+            Ok(())
+        }
+        Command::Harvest(args) => {
+            let target_node = cli.global.node.as_deref().ok_or_else(|| {
+                Error::Resolution(ResolutionError::TargetNodeNotFound {
+                    node_id: "<missing --node argument>".to_owned(),
+                })
+            })?;
+            let config_dir = cli.global.resolve_config_dir();
+            let state_dir = cli.global.resolve_state_dir();
+            let target_dir = cli.global.resolve_target_dir();
+            let context = cli.global.build_eval_context();
+            let resolver = Resolver::new();
+            let resolved = resolver.resolve_dir(&config_dir, target_node, &context)?;
+            let planned =
+                collect_planned_files(&resolved, &target_dir, cli.global.harness.as_deref())?;
+            let write_overlay = if args.dry_run {
+                None
+            } else {
+                args.write_overlay.as_deref()
+            };
+            let report = run_harvest(
+                &resolved.target_node,
+                &planned,
+                &target_dir,
+                &state_dir,
+                args.strategy,
+                write_overlay,
+            )?;
+
+            if cli.global.json {
+                let rendered = serde_json::to_string_pretty(&report)?;
+                writeln!(out, "{rendered}").map_err(|source| Error::Io {
+                    path: PathBuf::from("<stdout>"),
+                    source,
+                })?;
+            } else if report.entries.is_empty() {
+                writeln!(
+                    out,
+                    "No local drift detected for node {}",
+                    report.target_node
+                )
+                .map_err(|source| Error::Io {
+                    path: PathBuf::from("<stdout>"),
+                    source,
+                })?;
+            } else {
+                writeln!(
+                    out,
+                    "Harvest plan for node {} ({} drifted file(s), strategy: {:?})",
+                    report.target_node,
+                    report.entries.len(),
+                    report.strategy
+                )
+                .map_err(|source| Error::Io {
+                    path: PathBuf::from("<stdout>"),
+                    source,
+                })?;
+                for entry in &report.entries {
+                    writeln!(out, "  {:?}: {}", entry.state, entry.path.display()).map_err(
+                        |source| Error::Io {
+                            path: PathBuf::from("<stdout>"),
+                            source,
+                        },
+                    )?;
+                    if let Some(diff) = &entry.diff {
+                        write!(out, "{diff}").map_err(|source| Error::Io {
+                            path: PathBuf::from("<stdout>"),
+                            source,
+                        })?;
+                    }
+                }
+                if let Some(overlay) = &report.overlay_path {
+                    writeln!(out, "Wrote overlay manifest to {}", overlay.display()).map_err(
+                        |source| Error::Io {
+                            path: PathBuf::from("<stdout>"),
+                            source,
+                        },
+                    )?;
+                }
             }
             Ok(())
         }

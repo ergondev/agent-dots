@@ -86,6 +86,16 @@ pub fn check_secrets(
     diagnostics
 }
 
+/// Scan arbitrary text (such as harvested local edits) for literal secrets.
+///
+/// Opaque `secret://store/key` references are always allowed.
+#[must_use]
+pub fn scan_text_for_secrets(value: &str, target: &str) -> Vec<LintDiagnostic> {
+    let mut diagnostics = Vec::new();
+    scan_string(value, target, false, &[], &mut diagnostics);
+    diagnostics
+}
+
 fn scan_string(
     value: &str,
     target: &str,
