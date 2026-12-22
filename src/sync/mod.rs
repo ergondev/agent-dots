@@ -1,6 +1,8 @@
 //! Four-state sync engine, atomic staging, unified diff, apply, and rollback.
 
 pub mod diff;
+pub mod harvest;
+pub mod merge3;
 pub mod rollback;
 pub mod staging;
 pub mod state;
@@ -22,6 +24,11 @@ use crate::secrets::{ResolverRegistry, resolve_for_apply};
 use crate::{Error, Result, sha256_hex};
 
 pub use diff::render_unified_diff;
+pub use harvest::{HarvestEntry, HarvestReport, HarvestStrategy, run_harvest};
+pub use merge3::{
+    MergeOutcome, StructuredMergeOutcome, merge_json_str, merge_json_values, merge_lines,
+    merge_toml_str, merge_toml_values,
+};
 pub use rollback::{
     GenerationManifest, GenerationSummary, MANIFEST_SCHEMA_VERSION, ManifestAction, ManifestEntry,
     RollbackReport, TransactionRecord, append_transaction, execute_rollback, list_generations,
