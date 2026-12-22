@@ -9,6 +9,7 @@ pub mod cli;
 pub mod engine;
 pub mod error;
 pub mod frontend;
+pub mod hooks;
 pub mod init;
 pub mod ir;
 pub mod lint;

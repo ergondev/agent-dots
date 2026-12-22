@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 
 use crate::engine::EvalContext;
-use crate::frontend::{EnvValue, ListOp, ScalarValue, TrustZone};
+use crate::frontend::{EnvValue, HookStage, ListOp, ScalarValue, TrustZone};
 
 pub use provenance::{NodeId, ProvenanceEntry, ProvenanceEvent, ProvenanceLog, SkippedEntry};
 
@@ -74,6 +74,8 @@ pub struct PackageHookSpec {
     pub name: String,
     pub check_cmd: String,
     pub install_cmd: String,
+    #[serde(default)]
+    pub stage: HookStage,
 }
 
 /// Built-in lint policy derived from resolved settings and defaults.
