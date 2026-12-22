@@ -84,19 +84,22 @@ fn cli_init_respects_force_flag() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 #[test]
-fn cli_stub_commands_return_clean_not_implemented() -> Result<(), Box<dyn std::error::Error>> {
-    for subcmd in ["diff", "apply", "rollback"] {
+fn cli_sync_commands_report_missing_inputs() -> Result<(), Box<dyn std::error::Error>> {
+    for subcmd in ["diff", "apply"] {
         let output = Command::new(BIN).args(["--json", subcmd]).output()?;
-        assert_eq!(output.status.code(), Some(1));
+        assert_eq!(output.status.code(), Some(4));
 
         let payload: serde_json::Value = serde_json::from_slice(&output.stderr)?;
-        assert_eq!(payload["exit_code"], 1);
-        let msg = payload["error"]
-            .as_str()
-            .ok_or("expected error string in JSON stderr")?;
-        assert!(msg.contains(subcmd));
-        assert!(msg.contains("not yet implemented"));
+        assert_eq!(payload["exit_code"], 4);
     }
+
+    let state_dir = TempDir::new()?;
+    let output = Command::new(BIN)
+        .args(["--json", "--state-dir"])
+        .arg(state_dir.path())
+        .arg("rollback")
+        .output()?;
+    assert_eq!(output.status.code(), Some(3));
     Ok(())
 }
 

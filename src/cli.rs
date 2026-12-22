@@ -9,6 +9,8 @@ use crate::engine::{EvalContext, ResolutionError, Resolver, format_explain_text}
 use crate::error::{Error, Result, exit_code};
 use crate::init::{self, ManifestFormat};
 use crate::ir::{ProvenanceLog, ResolvedConfig};
+use crate::secrets::ResolverRegistry;
+use crate::sync::{collect_planned_files, execute_rollback, list_generations, run_apply, run_diff};
 
 /// Top-level CLI entrypoint for `agent-dots`.
 #[derive(Debug, Parser)]
@@ -41,6 +43,15 @@ pub struct GlobalArgs {
     /// Directory for four-state DB and rollback generations (default: $XDG_STATE_HOME/agent-dots).
     #[arg(long, global = true, env = "AGENT_DOTS_STATE_DIR", value_name = "PATH")]
     pub state_dir: Option<PathBuf>,
+
+    /// Root directory where rendered target files are written (default: $HOME).
+    #[arg(
+        long,
+        global = true,
+        env = "AGENT_DOTS_TARGET_DIR",
+        value_name = "PATH"
+    )]
+    pub target_dir: Option<PathBuf>,
 
     /// Target node ID to evaluate.
     #[arg(long, global = true, value_name = "ID")]
@@ -186,6 +197,38 @@ struct ExplainJsonOutput {
 }
 
 impl GlobalArgs {
+    fn resolve_state_dir(&self) -> PathBuf {
+        if let Some(dir) = &self.state_dir {
+            return dir.clone();
+        }
+        if let Ok(xdg) = std::env::var("XDG_STATE_HOME")
+            && !xdg.trim().is_empty()
+        {
+            return PathBuf::from(xdg).join("agent-dots");
+        }
+        if let Ok(home) = std::env::var("HOME")
+            && !home.trim().is_empty()
+        {
+            return PathBuf::from(home)
+                .join(".local")
+                .join("state")
+                .join("agent-dots");
+        }
+        PathBuf::from(".agent-dots-state")
+    }
+
+    fn resolve_target_dir(&self) -> PathBuf {
+        if let Some(dir) = &self.target_dir {
+            return dir.clone();
+        }
+        if let Ok(home) = std::env::var("HOME")
+            && !home.trim().is_empty()
+        {
+            return PathBuf::from(home);
+        }
+        PathBuf::from(".")
+    }
+
     fn resolve_config_dir(&self) -> PathBuf {
         if let Some(dir) = &self.config_dir {
             return dir.clone();
@@ -336,11 +379,163 @@ pub fn execute<W: Write>(cli: Cli, out: &mut W) -> Result<()> {
             }
             Ok(())
         }
-        Command::Diff(_) => Err(Error::NotImplemented { command: "diff" }),
-        Command::Apply(_) => Err(Error::NotImplemented { command: "apply" }),
-        Command::Rollback(_) => Err(Error::NotImplemented {
-            command: "rollback",
-        }),
+        Command::Diff(args) => {
+            let target_node = cli.global.node.as_deref().ok_or_else(|| {
+                Error::Resolution(ResolutionError::TargetNodeNotFound {
+                    node_id: "<missing --node argument>".to_owned(),
+                })
+            })?;
+            let config_dir = cli.global.resolve_config_dir();
+            let state_dir = cli.global.resolve_state_dir();
+            let target_dir = cli.global.resolve_target_dir();
+            let context = cli.global.build_eval_context();
+            let resolver = Resolver::new();
+            let resolved = resolver.resolve_dir(&config_dir, target_node, &context)?;
+            let planned =
+                collect_planned_files(&resolved, &target_dir, cli.global.harness.as_deref())?;
+            let report = run_diff(&resolved, &planned, &state_dir, Some(&config_dir))?;
+
+            if cli.global.json {
+                let rendered = serde_json::to_string_pretty(&report)?;
+                writeln!(out, "{rendered}").map_err(|source| Error::Io {
+                    path: PathBuf::from("<stdout>"),
+                    source,
+                })?;
+            } else {
+                for entry in &report.entries {
+                    if let Some(diff_text) = &entry.diff {
+                        write!(out, "{diff_text}").map_err(|source| Error::Io {
+                            path: PathBuf::from("<stdout>"),
+                            source,
+                        })?;
+                    }
+                }
+            }
+
+            if args.check && (report.has_changes || report.has_drift) {
+                return Err(Error::DriftOrConflict(
+                    "pending changes or local drift detected".to_owned(),
+                ));
+            }
+            Ok(())
+        }
+        Command::Apply(args) => {
+            let target_node = cli.global.node.as_deref().ok_or_else(|| {
+                Error::Resolution(ResolutionError::TargetNodeNotFound {
+                    node_id: "<missing --node argument>".to_owned(),
+                })
+            })?;
+            let config_dir = cli.global.resolve_config_dir();
+            let state_dir = cli.global.resolve_state_dir();
+            let target_dir = cli.global.resolve_target_dir();
+            let context = cli.global.build_eval_context();
+            let resolver = Resolver::new();
+            let resolved = resolver.resolve_dir(&config_dir, target_node, &context)?;
+            let planned =
+                collect_planned_files(&resolved, &target_dir, cli.global.harness.as_deref())?;
+            let secret_registry = ResolverRegistry::with_defaults();
+            let report = run_apply(
+                &resolved,
+                &planned,
+                &target_dir,
+                &state_dir,
+                Some(&config_dir),
+                &secret_registry,
+                args.dry_run,
+                args.force,
+            )?;
+
+            if cli.global.json {
+                let rendered = serde_json::to_string_pretty(&report)?;
+                writeln!(out, "{rendered}").map_err(|source| Error::Io {
+                    path: PathBuf::from("<stdout>"),
+                    source,
+                })?;
+            } else {
+                let label = if report.dry_run {
+                    "Would apply"
+                } else {
+                    "Applied"
+                };
+                writeln!(
+                    out,
+                    "{label} node {} (created: {}, updated: {}, unchanged: {})",
+                    report.target_node,
+                    report.created.len(),
+                    report.updated.len(),
+                    report.unchanged.len()
+                )
+                .map_err(|source| Error::Io {
+                    path: PathBuf::from("<stdout>"),
+                    source,
+                })?;
+                if let Some(gen_id) = &report.generation_id {
+                    writeln!(out, "  generation: {gen_id}").map_err(|source| Error::Io {
+                        path: PathBuf::from("<stdout>"),
+                        source,
+                    })?;
+                }
+            }
+            Ok(())
+        }
+        Command::Rollback(args) => {
+            let state_dir = cli.global.resolve_state_dir();
+            if args.list {
+                let generations = list_generations(&state_dir)?;
+                if cli.global.json {
+                    let rendered = serde_json::to_string_pretty(&generations)?;
+                    writeln!(out, "{rendered}").map_err(|source| Error::Io {
+                        path: PathBuf::from("<stdout>"),
+                        source,
+                    })?;
+                } else {
+                    for g in &generations {
+                        writeln!(
+                            out,
+                            "{} (node: {}, entries: {})",
+                            g.generation_id, g.target_node, g.entry_count
+                        )
+                        .map_err(|source| Error::Io {
+                            path: PathBuf::from("<stdout>"),
+                            source,
+                        })?;
+                    }
+                }
+                return Ok(());
+            }
+
+            let report = execute_rollback(
+                &state_dir,
+                args.generation.as_deref(),
+                args.dry_run,
+                args.force,
+            )?;
+            if cli.global.json {
+                let rendered = serde_json::to_string_pretty(&report)?;
+                writeln!(out, "{rendered}").map_err(|source| Error::Io {
+                    path: PathBuf::from("<stdout>"),
+                    source,
+                })?;
+            } else {
+                let label = if report.dry_run {
+                    "Would roll back"
+                } else {
+                    "Rolled back"
+                };
+                writeln!(
+                    out,
+                    "{label} generation {} (restored: {}, removed: {})",
+                    report.generation_id,
+                    report.restored.len(),
+                    report.removed.len()
+                )
+                .map_err(|source| Error::Io {
+                    path: PathBuf::from("<stdout>"),
+                    source,
+                })?;
+            }
+            Ok(())
+        }
     }
 }
 
