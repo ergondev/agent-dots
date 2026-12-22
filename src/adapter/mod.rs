@@ -1,8 +1,15 @@
 //! Pure harness adapters projecting canonical IR into harness-specific target files.
 
+pub mod antigravity;
 pub mod claude;
 pub mod codex;
+pub mod crush;
 pub mod gemini;
+pub mod grok;
+pub mod kimi;
+pub mod opencode;
+pub mod pi;
+pub mod zcode;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -13,9 +20,16 @@ use serde_json::{Map as JsonMap, Value as JsonValue};
 use crate::frontend::EnvValue;
 use crate::ir::{InstructionSection, ResolvedConfig};
 
+pub use antigravity::AntigravityAdapter;
 pub use claude::ClaudeAdapter;
 pub use codex::CodexAdapter;
+pub use crush::CrushAdapter;
 pub use gemini::GeminiAdapter;
+pub use grok::GrokAdapter;
+pub use kimi::KimiAdapter;
+pub use opencode::OpenCodeAdapter;
+pub use pi::PiAdapter;
+pub use zcode::ZCodeAdapter;
 
 /// Format of a projected target file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -119,13 +133,20 @@ impl AdapterRegistry {
         Self::default()
     }
 
-    /// Create an [`AdapterRegistry`] pre-populated with Claude, Codex, and Gemini adapters.
+    /// Create an [`AdapterRegistry`] pre-populated with all 10 built-in harness adapters.
     #[must_use]
     pub fn with_defaults() -> Self {
         let mut registry = Self::new();
+        registry.register(Box::new(AntigravityAdapter::new()));
         registry.register(Box::new(ClaudeAdapter::new()));
         registry.register(Box::new(CodexAdapter::new()));
+        registry.register(Box::new(CrushAdapter::new()));
         registry.register(Box::new(GeminiAdapter::new()));
+        registry.register(Box::new(GrokAdapter::new()));
+        registry.register(Box::new(KimiAdapter::new()));
+        registry.register(Box::new(OpenCodeAdapter::new()));
+        registry.register(Box::new(PiAdapter::new()));
+        registry.register(Box::new(ZCodeAdapter::new()));
         registry
     }
 
