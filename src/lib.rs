@@ -1,0 +1,35 @@
+//! Object-oriented multi-harness dotfile and AI agent configuration sync.
+
+use std::fmt::Write as _;
+
+use sha2::{Digest, Sha256};
+
+pub mod cli;
+pub mod error;
+pub mod init;
+
+pub use error::{Error, Result, exit_code};
+
+/// Compute the lowercase hex SHA-256 digest of `bytes`.
+#[must_use]
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sha256_hex;
+
+    #[test]
+    fn sha256_hex_matches_known_vector() {
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+    }
+}
