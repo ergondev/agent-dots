@@ -5,6 +5,7 @@ use std::process::ExitCode;
 use clap::{Args, Parser, Subcommand};
 use serde::Serialize;
 
+use crate::adapter::TargetScope;
 use crate::engine::{EvalContext, ResolutionError, Resolver, format_explain_text};
 use crate::error::{Error, Result, exit_code};
 use crate::hooks::{HookOutcome, HookPolicy, HookStage, run_hooks};
@@ -12,7 +13,7 @@ use crate::init::{self, ManifestFormat};
 use crate::ir::{ProvenanceLog, ResolvedConfig};
 use crate::secrets::ResolverRegistry;
 use crate::sync::{
-    HarvestStrategy, collect_planned_files, execute_rollback, list_generations,
+    HarvestStrategy, collect_planned_files_with_scope, execute_rollback, list_generations,
     run_apply_with_patterns, run_diff_with_patterns, run_harvest,
 };
 
@@ -159,12 +160,35 @@ pub struct ExplainArgs {
     pub show_skipped: bool,
 }
 
+/// Target output scope for harness files (`project` or `user`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, clap::ValueEnum)]
+pub enum TargetScopeArg {
+    /// Place harness files at the project root (default).
+    #[default]
+    Project,
+    /// Place harness files inside each harness's user home subdirectory.
+    User,
+}
+
+impl From<TargetScopeArg> for TargetScope {
+    fn from(value: TargetScopeArg) -> Self {
+        match value {
+            TargetScopeArg::Project => Self::Project,
+            TargetScopeArg::User => Self::User,
+        }
+    }
+}
+
 /// Arguments for `agent-dots diff`.
 #[derive(Debug, Args)]
 pub struct DiffArgs {
     /// Exit with code 3 when drift is detected.
     #[arg(long)]
     pub check: bool,
+
+    /// Harness output path layout relative to --target-dir.
+    #[arg(long, value_enum, default_value_t = TargetScopeArg::Project)]
+    pub scope: TargetScopeArg,
 }
 
 /// Arguments for `agent-dots apply`.
@@ -181,6 +205,10 @@ pub struct ApplyArgs {
     /// Skip declarative package and tool installer hooks during apply.
     #[arg(long)]
     pub no_hooks: bool,
+
+    /// Harness output path layout relative to --target-dir.
+    #[arg(long, value_enum, default_value_t = TargetScopeArg::Project)]
+    pub scope: TargetScopeArg,
 }
 
 /// Arguments for `agent-dots rollback`.
@@ -217,6 +245,10 @@ pub struct HarvestArgs {
     /// Conflict-resolution strategy for files in three-way conflict.
     #[arg(long, value_enum, default_value_t = HarvestStrategy::Merge)]
     pub strategy: HarvestStrategy,
+
+    /// Harness output path layout relative to --target-dir.
+    #[arg(long, value_enum, default_value_t = TargetScopeArg::Project)]
+    pub scope: TargetScopeArg,
 }
 
 /// Lifecycle stage filter for `agent-dots hooks`.
@@ -469,8 +501,12 @@ pub fn execute<W: Write>(cli: Cli, out: &mut W) -> Result<()> {
                 target_node,
                 &context,
             )?;
-            let planned =
-                collect_planned_files(&resolved, &target_dir, cli.global.harness.as_deref())?;
+            let planned = collect_planned_files_with_scope(
+                &resolved,
+                &target_dir,
+                cli.global.harness.as_deref(),
+                args.scope.into(),
+            )?;
             let report = run_diff_with_patterns(
                 &resolved,
                 &planned,
@@ -520,8 +556,12 @@ pub fn execute<W: Write>(cli: Cli, out: &mut W) -> Result<()> {
                 target_node,
                 &context,
             )?;
-            let planned =
-                collect_planned_files(&resolved, &target_dir, cli.global.harness.as_deref())?;
+            let planned = collect_planned_files_with_scope(
+                &resolved,
+                &target_dir,
+                cli.global.harness.as_deref(),
+                args.scope.into(),
+            )?;
             let hook_policy = HookPolicy::default();
             if !args.no_hooks && !resolved.package_hooks.is_empty() {
                 let pre_report = run_hooks(
@@ -674,8 +714,12 @@ pub fn execute<W: Write>(cli: Cli, out: &mut W) -> Result<()> {
                 target_node,
                 &context,
             )?;
-            let planned =
-                collect_planned_files(&resolved, &target_dir, cli.global.harness.as_deref())?;
+            let planned = collect_planned_files_with_scope(
+                &resolved,
+                &target_dir,
+                cli.global.harness.as_deref(),
+                args.scope.into(),
+            )?;
             let write_overlay = if args.dry_run {
                 None
             } else {
@@ -837,7 +881,7 @@ mod tests {
         assert!(cli.global.json);
         assert!(matches!(
             cli.command,
-            Command::Diff(DiffArgs { check: true })
+            Command::Diff(DiffArgs { check: true, .. })
         ));
         Ok(())
     }

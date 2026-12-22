@@ -13,7 +13,10 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::adapter::{AdapterRegistry, PlannedFile, extract_planned_mode, project_dotfiles};
+use crate::adapter::{
+    AdapterRegistry, PlannedFile, TargetScope, extract_planned_mode, project_dotfiles,
+    scope_target_path,
+};
 use crate::frontend::{ScalarValue, TrustZone};
 use crate::ir::ResolvedConfig;
 use crate::lint::LintRunner;
@@ -67,11 +70,22 @@ pub struct ApplyReport {
 }
 
 /// Project `ir` through the selected harness adapter (or all default adapters) into target paths
-/// rooted at `target_dir`.
+/// rooted at `target_dir` using [`TargetScope::Project`].
 pub fn collect_planned_files(
     ir: &ResolvedConfig,
     target_dir: &Path,
     harness: Option<&str>,
+) -> Result<Vec<PlannedFile>> {
+    collect_planned_files_with_scope(ir, target_dir, harness, TargetScope::Project)
+}
+
+/// Project `ir` through the selected harness adapter (or all default adapters) into target paths
+/// rooted at `target_dir` using the given [`TargetScope`].
+pub fn collect_planned_files_with_scope(
+    ir: &ResolvedConfig,
+    target_dir: &Path,
+    harness: Option<&str>,
+    scope: TargetScope,
 ) -> Result<Vec<PlannedFile>> {
     let registry = AdapterRegistry::with_defaults();
     let names: Vec<&str> = match harness {
@@ -93,10 +107,11 @@ pub fn collect_planned_files(
             .map_err(|err| Error::PolicyViolation(err.to_string()))?;
 
         for mut file in planned {
-            let full_path = if file.path.is_absolute() {
-                file.path.clone()
+            let scoped_rel = scope_target_path(name, &file.path, scope);
+            let full_path = if scoped_rel.is_absolute() {
+                scoped_rel.clone()
             } else {
-                target_dir.join(&file.path)
+                target_dir.join(&scoped_rel)
             };
             if let Ok(Some((bytes, _))) = read_live_file(&full_path) {
                 existing_files.insert(file.path.clone(), bytes);
