@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img">
+  <title>Six-Node Prompt</title>
+  <path fill="none" stroke="#7C5CFF" stroke-width="5" stroke-linejoin="round" d="m11 11 13.5 10.5L38 32 24.5 42.5 11 53"/>
+  <g fill="#7C5CFF">
+    <circle cx="11" cy="11" r="7.5"/>
+    <circle cx="24.5" cy="21.5" r="7.5"/>
+    <circle cx="38" cy="32" r="7.5"/>
+    <circle cx="24.5" cy="42.5" r="7.5"/>
+    <circle cx="11" cy="53" r="7.5"/>
+  </g>
+  <circle cx="53" cy="53" r="7.5" fill="#E6399B"/>
+</svg>
