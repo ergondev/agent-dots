@@ -82,7 +82,7 @@ jobs:
         run: cargo test --all-targets
 
   build:
-    name: Build (${{ matrix.target }})
+    name: Build (${{ matrix.name }})
     needs: verify
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
@@ -90,24 +90,24 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - target: x86_64-unknown-linux-gnu
+          - name: x86_64-unknown-linux-gnu
+            targets: x86_64-unknown-linux-gnu
             os: ubuntu-latest
             archive: tar.gz
             binary: agent-dots
-          - target: aarch64-unknown-linux-gnu
+          - name: aarch64-unknown-linux-gnu
+            targets: aarch64-unknown-linux-gnu
             os: ubuntu-latest
             archive: tar.gz
             binary: agent-dots
             cross_gcc: true
-          - target: x86_64-apple-darwin
+          - name: macos
+            targets: aarch64-apple-darwin x86_64-apple-darwin
             os: macos-latest
             archive: tar.gz
             binary: agent-dots
-          - target: aarch64-apple-darwin
-            os: macos-latest
-            archive: tar.gz
-            binary: agent-dots
-          - target: x86_64-pc-windows-msvc
+          - name: x86_64-pc-windows-msvc
+            targets: x86_64-pc-windows-msvc
             os: windows-latest
             archive: zip
             binary: agent-dots.exe
@@ -119,8 +119,6 @@ jobs:
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target }}
 
       - name: Install ARM64 Linux cross-compiler
         if: matrix.cross_gcc == true
@@ -136,54 +134,66 @@ jobs:
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
             target/
-          key: ${{ runner.os }}-${{ matrix.target }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          key: ${{ runner.os }}-${{ matrix.name }}-cargo-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: |
-            ${{ runner.os }}-${{ matrix.target }}-cargo-
+            ${{ runner.os }}-${{ matrix.name }}-cargo-
 
-      - name: Build release binary
+      - name: Build release binaries
+        shell: bash
         env:
+          TARGETS: ${{ matrix.targets }}
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
-        run: cargo build --release --locked --target "${{ matrix.target }}"
+        run: |
+          set -euo pipefail
+          for target in ${TARGETS}; do
+            rustup target add "${target}"
+            cargo build --release --locked --target "${target}"
+          done
 
-      - name: Package Unix archive
+      - name: Package Unix archives
         if: matrix.archive == 'tar.gz'
         shell: bash
         env:
           VERSION: ${{ needs.verify.outputs.version }}
-          TARGET: ${{ matrix.target }}
+          TARGETS: ${{ matrix.targets }}
           BINARY: ${{ matrix.binary }}
         run: |
           set -euo pipefail
-          pkg_name="agent-dots-${VERSION}-${TARGET}"
-          mkdir -p "dist/${pkg_name}"
-          cp "target/${TARGET}/release/${BINARY}" "dist/${pkg_name}/"
-          cp LICENSE README.md "dist/${pkg_name}/"
-          tar -C dist -czf "dist/${pkg_name}.tar.gz" "${pkg_name}"
-          (cd dist && sha256sum "${pkg_name}.tar.gz" > "${pkg_name}.tar.gz.sha256")
-          rm -rf "dist/${pkg_name}"
+          for target in ${TARGETS}; do
+            pkg_name="agent-dots-${VERSION}-${target}"
+            mkdir -p "dist/${pkg_name}"
+            cp "target/${target}/release/${BINARY}" "dist/${pkg_name}/"
+            cp LICENSE README.md "dist/${pkg_name}/"
+            tar -C dist -czf "dist/${pkg_name}.tar.gz" "${pkg_name}"
+            (cd dist && sha256sum "${pkg_name}.tar.gz" > "${pkg_name}.tar.gz.sha256")
+            rm -rf "dist/${pkg_name}"
+          done
 
       - name: Package Windows archive
         if: matrix.archive == 'zip'
         shell: pwsh
         env:
           VERSION: ${{ needs.verify.outputs.version }}
-          TARGET: ${{ matrix.target }}
+          TARGETS: ${{ matrix.targets }}
           BINARY: ${{ matrix.binary }}
         run: |
           $ErrorActionPreference = 'Stop'
-          $pkgName = "agent-dots-$env:VERSION-$env:TARGET"
-          New-Item -ItemType Directory -Force -Path "dist/$pkgName" | Out-Null
-          Copy-Item "target/$env:TARGET/release/$env:BINARY" "dist/$pkgName/"
-          Copy-Item "LICENSE", "README.md" "dist/$pkgName/"
-          Compress-Archive -Path "dist/$pkgName" -DestinationPath "dist/$pkgName.zip"
-          $hash = (Get-FileHash -Algorithm SHA256 "dist/$pkgName.zip").Hash.ToLower()
-          "$hash  $pkgName.zip" | Out-File -FilePath "dist/$pkgName.zip.sha256" -Encoding ascii -NoNewline
-          Remove-Item -Recurse -Force "dist/$pkgName"
+          foreach ($target in ($env:TARGETS -split '\s+')) {
+            if (-not $target) { continue }
+            $pkgName = "agent-dots-$env:VERSION-$target"
+            New-Item -ItemType Directory -Force -Path "dist/$pkgName" | Out-Null
+            Copy-Item "target/$target/release/$env:BINARY" "dist/$pkgName/"
+            Copy-Item "LICENSE", "README.md" "dist/$pkgName/"
+            Compress-Archive -Path "dist/$pkgName" -DestinationPath "dist/$pkgName.zip"
+            $hash = (Get-FileHash -Algorithm SHA256 "dist/$pkgName.zip").Hash.ToLower()
+            "$hash  $pkgName.zip" | Out-File -FilePath "dist/$pkgName.zip.sha256" -Encoding ascii -NoNewline
+            Remove-Item -Recurse -Force "dist/$pkgName"
+          }
 
       - name: Upload release artifact
         uses: actions/upload-artifact@v4
         with:
-          name: agent-dots-${{ matrix.target }}
+          name: agent-dots-${{ matrix.name }}
           path: |
             dist/*.tar.gz
             dist/*.zip
