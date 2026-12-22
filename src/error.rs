@@ -47,6 +47,9 @@ pub enum Error {
     #[error("policy or lint check failed: {0}")]
     PolicyViolation(String),
 
+    #[error("lint gate failed: {0}")]
+    LintFailure(String),
+
     #[error("secret resolution failed: {0}")]
     SecretResolution(String),
 
@@ -66,7 +69,7 @@ impl Error {
             | Self::NotImplemented { .. } => exit_code::RUNTIME_ERROR,
             Self::DriftOrConflict(_) => exit_code::DRIFT_OR_CONFLICT,
             Self::Resolution(_) => exit_code::RESOLUTION_ERROR,
-            Self::PolicyViolation(_) => exit_code::POLICY_VIOLATION,
+            Self::PolicyViolation(_) | Self::LintFailure(_) => exit_code::POLICY_VIOLATION,
             Self::SecretResolution(_) => exit_code::SECRET_RESOLUTION,
         }
     }
