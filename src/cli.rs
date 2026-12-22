@@ -5,8 +5,10 @@ use std::process::ExitCode;
 use clap::{Args, Parser, Subcommand};
 use serde::Serialize;
 
+use crate::engine::{EvalContext, ResolutionError, Resolver, format_explain_text};
 use crate::error::{Error, Result, exit_code};
 use crate::init::{self, ManifestFormat};
+use crate::ir::{ProvenanceLog, ResolvedConfig};
 
 /// Top-level CLI entrypoint for `agent-dots`.
 #[derive(Debug, Parser)]
@@ -67,6 +69,14 @@ pub struct GlobalArgs {
     /// Active profile selector.
     #[arg(long, global = true, value_name = "PROFILE")]
     pub profile: Option<String>,
+
+    /// Override host selector.
+    #[arg(long, global = true, value_name = "HOST")]
+    pub host: Option<String>,
+
+    /// Custom selector tags (may be passed multiple times).
+    #[arg(long = "tag", global = true, value_name = "TAG")]
+    pub tags: Vec<String>,
 
     /// Emit machine-readable JSON output.
     #[arg(long, global = true)]
@@ -166,6 +176,65 @@ struct JsonError {
     exit_code: u8,
 }
 
+#[derive(Debug, Serialize)]
+struct ExplainJsonOutput {
+    target_node: String,
+    eval_context: EvalContext,
+    key_filter: Option<String>,
+    resolved: ResolvedConfig,
+    provenance: ProvenanceLog,
+}
+
+impl GlobalArgs {
+    fn resolve_config_dir(&self) -> PathBuf {
+        if let Some(dir) = &self.config_dir {
+            return dir.clone();
+        }
+        if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME")
+            && !xdg.trim().is_empty()
+        {
+            return PathBuf::from(xdg).join("agent-dots");
+        }
+        if let Ok(home) = std::env::var("HOME")
+            && !home.trim().is_empty()
+        {
+            return PathBuf::from(home).join(".config").join("agent-dots");
+        }
+        PathBuf::from(".")
+    }
+
+    fn build_eval_context(&self) -> EvalContext {
+        let mut ctx = EvalContext::from_host();
+        if let Some(os) = &self.os {
+            ctx.os = Some(os.clone());
+        }
+        if let Some(env) = &self.env {
+            ctx.env = Some(env.clone());
+        }
+        if let Some(host) = &self.host {
+            ctx.host = Some(host.clone());
+        }
+        if let Some(profile) = &self.profile {
+            ctx.profile = Some(profile.clone());
+        }
+        if let Some(role) = &self.role {
+            ctx.role = Some(role.clone());
+        }
+        if let Some(harness) = &self.harness {
+            ctx.harness = Some(harness.clone());
+        }
+        if let Some(model) = &self.model {
+            ctx.model = Some(model.clone());
+        }
+        for tag in &self.tags {
+            if !tag.trim().is_empty() {
+                ctx.tags.insert(tag.trim().to_owned());
+            }
+        }
+        ctx
+    }
+}
+
 /// Parse CLI arguments from the environment, execute the command, and return an exit code.
 pub fn run() -> ExitCode {
     let cli = Cli::parse();
@@ -231,7 +300,42 @@ pub fn execute<W: Write>(cli: Cli, out: &mut W) -> Result<()> {
             }
             Ok(())
         }
-        Command::Explain(_) => Err(Error::NotImplemented { command: "explain" }),
+        Command::Explain(args) => {
+            let target_node = cli.global.node.as_deref().ok_or_else(|| {
+                Error::Resolution(ResolutionError::TargetNodeNotFound {
+                    node_id: "<missing --node argument>".to_owned(),
+                })
+            })?;
+            let config_dir = cli.global.resolve_config_dir();
+            let context = cli.global.build_eval_context();
+            let resolver = Resolver::new();
+            let resolved = resolver.resolve_dir(&config_dir, target_node, &context)?;
+
+            if cli.global.json {
+                let filtered = resolved
+                    .provenance
+                    .filtered(args.key.as_deref(), args.show_skipped);
+                let payload = ExplainJsonOutput {
+                    target_node: resolved.target_node.clone(),
+                    eval_context: resolved.eval_context.clone(),
+                    key_filter: args.key.clone(),
+                    provenance: filtered,
+                    resolved,
+                };
+                let rendered = serde_json::to_string_pretty(&payload)?;
+                writeln!(out, "{rendered}").map_err(|source| Error::Io {
+                    path: PathBuf::from("<stdout>"),
+                    source,
+                })?;
+            } else {
+                let text = format_explain_text(&resolved, args.key.as_deref(), args.show_skipped);
+                write!(out, "{text}").map_err(|source| Error::Io {
+                    path: PathBuf::from("<stdout>"),
+                    source,
+                })?;
+            }
+            Ok(())
+        }
         Command::Diff(_) => Err(Error::NotImplemented { command: "diff" }),
         Command::Apply(_) => Err(Error::NotImplemented { command: "apply" }),
         Command::Rollback(_) => Err(Error::NotImplemented {

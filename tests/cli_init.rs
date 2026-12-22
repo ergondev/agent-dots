@@ -85,7 +85,7 @@ fn cli_init_respects_force_flag() -> Result<(), Box<dyn std::error::Error>> {
 
 #[test]
 fn cli_stub_commands_return_clean_not_implemented() -> Result<(), Box<dyn std::error::Error>> {
-    for subcmd in ["explain", "diff", "apply", "rollback"] {
+    for subcmd in ["diff", "apply", "rollback"] {
         let output = Command::new(BIN).args(["--json", subcmd]).output()?;
         assert_eq!(output.status.code(), Some(1));
 

@@ -5,9 +5,11 @@ use std::fmt::Write as _;
 use sha2::{Digest, Sha256};
 
 pub mod cli;
+pub mod engine;
 pub mod error;
 pub mod frontend;
 pub mod init;
+pub mod ir;
 
 pub use error::{Error, Result, exit_code};
 
