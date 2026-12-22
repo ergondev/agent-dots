@@ -172,7 +172,9 @@ impl FrontendRegistry {
             path: source_path.to_path_buf(),
             source,
         })?;
-        frontend.parse(source_path, &input)
+        let mut node = frontend.parse(source_path, &input)?;
+        resolve_external_refs(&mut node, source_path)?;
+        Ok(node)
     }
 }
 
@@ -215,12 +217,11 @@ pub(crate) fn finalize_node(
     }
 
     validate_instructions(source_path, "", &node.instructions)?;
+    validate_dotfiles(source_path, "", &node.dotfiles)?;
     for (idx, overlay) in node.overlays.iter().enumerate() {
-        validate_instructions(
-            source_path,
-            &format!("overlays[{idx}]."),
-            &overlay.instructions,
-        )?;
+        let prefix = format!("overlays[{idx}].");
+        validate_instructions(source_path, &prefix, &overlay.instructions)?;
+        validate_dotfiles(source_path, &prefix, &overlay.dotfiles)?;
     }
 
     node.populate_spans(source_path, input);
@@ -241,15 +242,180 @@ fn validate_instructions(
                 message: "instruction section id must not be empty".to_owned(),
             });
         }
-        if section.tombstone && section.content.is_some() {
+        if section.tombstone && (section.content.is_some() || section.content_file.is_some()) {
             return Err(FrontendError::InvalidField {
                 path: source_path.to_path_buf(),
                 key_path,
-                message: "tombstoned instruction section must not also specify content".to_owned(),
+                message:
+                    "tombstoned instruction section must not also specify content or content_file"
+                        .to_owned(),
+            });
+        }
+        if section.content.is_some() && section.content_file.is_some() {
+            return Err(FrontendError::InvalidField {
+                path: source_path.to_path_buf(),
+                key_path,
+                message: "instruction section must not specify both content and content_file"
+                    .to_owned(),
+            });
+        }
+        if let Some(rel) = &section.content_file {
+            validate_relative_ref(source_path, &format!("{key_path}.content_file"), rel)?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_dotfiles(
+    source_path: &Path,
+    prefix: &str,
+    dotfiles: &BTreeMap<String, RawEntry<RawDotfile>>,
+) -> Result<(), FrontendError> {
+    for (name, entry) in dotfiles {
+        let RawEntry::Live(dotfile) = entry else {
+            continue;
+        };
+        let key_path = format!("{prefix}dotfiles.{name}");
+        if dotfile.content.is_some() && dotfile.source_path.is_some() {
+            return Err(FrontendError::InvalidField {
+                path: source_path.to_path_buf(),
+                key_path,
+                message: "dotfile must not specify both content and source_path".to_owned(),
+            });
+        }
+        if dotfile.content.is_none() && dotfile.source_path.is_none() {
+            return Err(FrontendError::InvalidField {
+                path: source_path.to_path_buf(),
+                key_path,
+                message: "dotfile must specify either content or source_path".to_owned(),
+            });
+        }
+        if let Some(rel) = &dotfile.source_path {
+            validate_relative_ref(source_path, &format!("{key_path}.source_path"), rel)?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_relative_ref(
+    source_path: &Path,
+    key_path: &str,
+    rel: &str,
+) -> Result<(), FrontendError> {
+    let trimmed = rel.trim();
+    if trimmed.is_empty() {
+        return Err(FrontendError::InvalidField {
+            path: source_path.to_path_buf(),
+            key_path: key_path.to_owned(),
+            message: "external file reference must not be empty".to_owned(),
+        });
+    }
+    let rel_path = Path::new(trimmed);
+    if rel_path.is_absolute() {
+        return Err(FrontendError::InvalidField {
+            path: source_path.to_path_buf(),
+            key_path: key_path.to_owned(),
+            message: format!("external file reference '{trimmed}' must be relative"),
+        });
+    }
+    for component in rel_path.components() {
+        if matches!(component, std::path::Component::ParentDir) {
+            return Err(FrontendError::InvalidField {
+                path: source_path.to_path_buf(),
+                key_path: key_path.to_owned(),
+                message: format!(
+                    "external file reference '{trimmed}' must not traverse parent directories ('..')"
+                ),
             });
         }
     }
     Ok(())
+}
+
+fn resolve_external_refs(node: &mut RawNode, source_path: &Path) -> Result<(), FrontendError> {
+    let base_dir = source_path.parent().unwrap_or_else(|| Path::new("."));
+    resolve_instructions_refs(base_dir, source_path, "", &mut node.instructions)?;
+    resolve_dotfiles_refs(base_dir, source_path, "", &mut node.dotfiles)?;
+    for (idx, overlay) in node.overlays.iter_mut().enumerate() {
+        let prefix = format!("overlays[{idx}].");
+        resolve_instructions_refs(base_dir, source_path, &prefix, &mut overlay.instructions)?;
+        resolve_dotfiles_refs(base_dir, source_path, &prefix, &mut overlay.dotfiles)?;
+    }
+    Ok(())
+}
+
+fn resolve_instructions_refs(
+    base_dir: &Path,
+    source_path: &Path,
+    prefix: &str,
+    sections: &mut [RawInstructionSection],
+) -> Result<(), FrontendError> {
+    for (idx, section) in sections.iter_mut().enumerate() {
+        let Some(rel) = section.content_file.take() else {
+            continue;
+        };
+        let key_path = format!("{prefix}instructions[{idx}].content_file");
+        let full_path = resolve_safe_path(base_dir, source_path, &key_path, &rel)?;
+        let content = fs::read_to_string(&full_path).map_err(|source| FrontendError::Io {
+            path: full_path,
+            source,
+        })?;
+        section.content = Some(content);
+    }
+    Ok(())
+}
+
+fn resolve_dotfiles_refs(
+    base_dir: &Path,
+    source_path: &Path,
+    prefix: &str,
+    dotfiles: &mut BTreeMap<String, RawEntry<RawDotfile>>,
+) -> Result<(), FrontendError> {
+    for (name, entry) in dotfiles.iter_mut() {
+        let RawEntry::Live(dotfile) = entry else {
+            continue;
+        };
+        let Some(rel) = dotfile.source_path.take() else {
+            continue;
+        };
+        let key_path = format!("{prefix}dotfiles.{name}.source_path");
+        let full_path = resolve_safe_path(base_dir, source_path, &key_path, &rel)?;
+        let content = fs::read_to_string(&full_path).map_err(|source| FrontendError::Io {
+            path: full_path,
+            source,
+        })?;
+        dotfile.content = Some(content);
+    }
+    Ok(())
+}
+
+fn resolve_safe_path(
+    base_dir: &Path,
+    source_path: &Path,
+    key_path: &str,
+    rel: &str,
+) -> Result<PathBuf, FrontendError> {
+    validate_relative_ref(source_path, key_path, rel)?;
+    let candidate = base_dir.join(rel.trim());
+    let canonical_base = fs::canonicalize(base_dir).map_err(|source| FrontendError::Io {
+        path: base_dir.to_path_buf(),
+        source,
+    })?;
+    let canonical_target = fs::canonicalize(&candidate).map_err(|source| FrontendError::Io {
+        path: candidate,
+        source,
+    })?;
+    if !canonical_target.starts_with(&canonical_base) {
+        return Err(FrontendError::InvalidField {
+            path: source_path.to_path_buf(),
+            key_path: key_path.to_owned(),
+            message: format!(
+                "external file reference '{rel}' escapes manifest directory '{}'",
+                base_dir.display()
+            ),
+        });
+    }
+    Ok(canonical_target)
 }
 
 #[cfg(test)]

@@ -1,6 +1,6 @@
 //! Fail-closed literal-secret leak guard and private URL pattern validator.
 
-use crate::frontend::{EnvValue, ScalarValue};
+use crate::frontend::{EnvValue, ScalarValue, TrustZone};
 use crate::ir::ResolvedConfig;
 
 use super::{LintDiagnostic, LintSeverity};
@@ -26,10 +26,10 @@ pub fn check_secrets(
     disallowed_private_urls: &[String],
 ) -> Vec<LintDiagnostic> {
     let mut diagnostics = Vec::new();
-    let is_public = config
-        .settings
-        .get("visibility")
-        .is_some_and(|v| matches!(v, ScalarValue::String(s) if s.eq_ignore_ascii_case("public")));
+    let is_public = config.trust_zone == TrustZone::RepoTracked
+        || config.settings.get("visibility").is_some_and(
+            |v| matches!(v, ScalarValue::String(s) if s.eq_ignore_ascii_case("public")),
+        );
 
     for (key, value) in &config.settings {
         if let ScalarValue::String(s) = value {
