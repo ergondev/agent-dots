@@ -1,0 +1,281 @@
+use std::io::{self, Write};
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use clap::{Args, Parser, Subcommand};
+use serde::Serialize;
+
+use crate::error::{Error, Result, exit_code};
+use crate::init::{self, ManifestFormat};
+
+/// Top-level CLI entrypoint for `agent-dots`.
+#[derive(Debug, Parser)]
+#[command(
+    name = "agent-dots",
+    version,
+    about = "Object-oriented multi-harness dotfile and AI agent configuration sync",
+    propagate_version = true
+)]
+pub struct Cli {
+    #[command(flatten)]
+    pub global: GlobalArgs,
+
+    #[command(subcommand)]
+    pub command: Command,
+}
+
+/// Global flags shared across all subcommands.
+#[derive(Debug, Args)]
+pub struct GlobalArgs {
+    /// Directory containing manifest nodes (default: $XDG_CONFIG_HOME/agent-dots).
+    #[arg(
+        long,
+        global = true,
+        env = "AGENT_DOTS_CONFIG_DIR",
+        value_name = "PATH"
+    )]
+    pub config_dir: Option<PathBuf>,
+
+    /// Directory for four-state DB and rollback generations (default: $XDG_STATE_HOME/agent-dots).
+    #[arg(long, global = true, env = "AGENT_DOTS_STATE_DIR", value_name = "PATH")]
+    pub state_dir: Option<PathBuf>,
+
+    /// Target node ID to evaluate.
+    #[arg(long, global = true, value_name = "ID")]
+    pub node: Option<String>,
+
+    /// Active agent role selector.
+    #[arg(long, global = true, value_name = "ROLE")]
+    pub role: Option<String>,
+
+    /// Active coding harness selector.
+    #[arg(long, global = true, value_name = "HARNESS")]
+    pub harness: Option<String>,
+
+    /// Active model selector.
+    #[arg(long, global = true, value_name = "MODEL")]
+    pub model: Option<String>,
+
+    /// Override OS selector.
+    #[arg(long, global = true, value_name = "OS")]
+    pub os: Option<String>,
+
+    /// Active environment selector (for example host or pod).
+    #[arg(long, global = true, value_name = "ENV")]
+    pub env: Option<String>,
+
+    /// Active profile selector.
+    #[arg(long, global = true, value_name = "PROFILE")]
+    pub profile: Option<String>,
+
+    /// Emit machine-readable JSON output.
+    #[arg(long, global = true)]
+    pub json: bool,
+}
+
+/// Milestone 1 subcommands.
+#[derive(Debug, Subcommand)]
+pub enum Command {
+    /// Scaffold a starter agent-dots hierarchy (base, user, role).
+    Init(InitArgs),
+
+    /// Resolve the target node and print provenance for every field and list.
+    Explain(ExplainArgs),
+
+    /// Compile targets, run lints, and show unified diff against live disk.
+    Diff(DiffArgs),
+
+    /// Run lints, resolve secrets, stage atomically, write files, and record rollback manifest.
+    Apply(ApplyArgs),
+
+    /// Restore live files from a recorded XDG generation manifest.
+    Rollback(RollbackArgs),
+}
+
+/// Arguments for `agent-dots init`.
+#[derive(Debug, Args)]
+pub struct InitArgs {
+    /// Target directory for the starter hierarchy (defaults to --config-dir or current directory).
+    #[arg(value_name = "DIR")]
+    pub dir: Option<PathBuf>,
+
+    /// Manifest format for scaffolded nodes.
+    #[arg(long, value_enum, default_value_t = ManifestFormat::Toml)]
+    pub format: ManifestFormat,
+
+    /// Overwrite existing scaffolded files.
+    #[arg(long)]
+    pub force: bool,
+}
+
+/// Arguments for `agent-dots explain`.
+#[derive(Debug, Args)]
+pub struct ExplainArgs {
+    /// Filter provenance output to a specific canonical key path.
+    #[arg(long, value_name = "PATH")]
+    pub key: Option<String>,
+
+    /// Include non-matching overlays skipped during selector evaluation.
+    #[arg(long)]
+    pub show_skipped: bool,
+}
+
+/// Arguments for `agent-dots diff`.
+#[derive(Debug, Args)]
+pub struct DiffArgs {
+    /// Exit with code 3 when drift is detected.
+    #[arg(long)]
+    pub check: bool,
+}
+
+/// Arguments for `agent-dots apply`.
+#[derive(Debug, Args)]
+pub struct ApplyArgs {
+    /// Compile and validate without writing files or modifying state.
+    #[arg(long)]
+    pub dry_run: bool,
+
+    /// Overwrite local drift without failing.
+    #[arg(long)]
+    pub force: bool,
+}
+
+/// Arguments for `agent-dots rollback`.
+#[derive(Debug, Args)]
+pub struct RollbackArgs {
+    /// Generation ID to restore (defaults to the latest applied generation).
+    #[arg(value_name = "GEN")]
+    pub generation: Option<String>,
+
+    /// List recorded generations instead of rolling back.
+    #[arg(long)]
+    pub list: bool,
+
+    /// Preview rollback actions without modifying files.
+    #[arg(long)]
+    pub dry_run: bool,
+
+    /// Remove created files even if modified after apply.
+    #[arg(long)]
+    pub force: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct JsonError {
+    error: String,
+    exit_code: u8,
+}
+
+/// Parse CLI arguments from the environment, execute the command, and return an exit code.
+pub fn run() -> ExitCode {
+    let cli = Cli::parse();
+    let json_mode = cli.global.json;
+    let mut stdout = io::stdout().lock();
+
+    match execute(cli, &mut stdout) {
+        Ok(()) => ExitCode::from(exit_code::SUCCESS),
+        Err(err) => {
+            let mut stderr = io::stderr().lock();
+            if json_mode {
+                let payload = JsonError {
+                    error: err.to_string(),
+                    exit_code: err.exit_code(),
+                };
+                if let Ok(rendered) = serde_json::to_string_pretty(&payload) {
+                    let _ = writeln!(stderr, "{rendered}");
+                } else {
+                    let _ = writeln!(stderr, "error: {err}");
+                }
+            } else {
+                let _ = writeln!(stderr, "error: {err}");
+            }
+            err.to_exit_code()
+        }
+    }
+}
+
+/// Execute a parsed [`Cli`] command, writing standard output to `out`.
+pub fn execute<W: Write>(cli: Cli, out: &mut W) -> Result<()> {
+    match cli.command {
+        Command::Init(args) => {
+            let root = args
+                .dir
+                .or(cli.global.config_dir)
+                .unwrap_or_else(|| PathBuf::from("."));
+            let report = init::scaffold(&root, args.format, args.force)?;
+            if cli.global.json {
+                let rendered = serde_json::to_string_pretty(&report)?;
+                writeln!(out, "{rendered}").map_err(|source| Error::Io {
+                    path: PathBuf::from("<stdout>"),
+                    source,
+                })?;
+            } else {
+                writeln!(
+                    out,
+                    "Initialized {} starter hierarchy in {}",
+                    report.format.extension(),
+                    report.root.display()
+                )
+                .map_err(|source| Error::Io {
+                    path: PathBuf::from("<stdout>"),
+                    source,
+                })?;
+                for file in &report.files {
+                    writeln!(out, "  created {}", file.path.display()).map_err(|source| {
+                        Error::Io {
+                            path: PathBuf::from("<stdout>"),
+                            source,
+                        }
+                    })?;
+                }
+            }
+            Ok(())
+        }
+        Command::Explain(_) => Err(Error::NotImplemented { command: "explain" }),
+        Command::Diff(_) => Err(Error::NotImplemented { command: "diff" }),
+        Command::Apply(_) => Err(Error::NotImplemented { command: "apply" }),
+        Command::Rollback(_) => Err(Error::NotImplemented {
+            command: "rollback",
+        }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::CommandFactory;
+
+    #[test]
+    fn cli_definition_is_valid() {
+        Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn parse_global_flags_with_subcommand() -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let cli = Cli::try_parse_from([
+            "agent-dots",
+            "--config-dir",
+            "/tmp/cfg",
+            "--state-dir",
+            "/tmp/state",
+            "--node",
+            "role/task-worker",
+            "--harness",
+            "claude",
+            "--json",
+            "diff",
+            "--check",
+        ])?;
+
+        assert_eq!(cli.global.config_dir, Some(PathBuf::from("/tmp/cfg")));
+        assert_eq!(cli.global.state_dir, Some(PathBuf::from("/tmp/state")));
+        assert_eq!(cli.global.node.as_deref(), Some("role/task-worker"));
+        assert_eq!(cli.global.harness.as_deref(), Some("claude"));
+        assert!(cli.global.json);
+        assert!(matches!(
+            cli.command,
+            Command::Diff(DiffArgs { check: true })
+        ));
+        Ok(())
+    }
+}
