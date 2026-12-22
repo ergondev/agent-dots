@@ -586,6 +586,7 @@ impl<'a> MergeEngine<'a> {
             name: hook.name.clone(),
             check_cmd: hook.check_cmd.clone(),
             install_cmd: hook.install_cmd.clone(),
+            stage: hook.stage,
         };
         let summary = format!("install={}", spec.install_cmd);
         Self::merge_map_live(

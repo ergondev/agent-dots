@@ -7,6 +7,7 @@ use serde::Serialize;
 
 use crate::engine::{EvalContext, ResolutionError, Resolver, format_explain_text};
 use crate::error::{Error, Result, exit_code};
+use crate::hooks::{HookOutcome, HookPolicy, HookStage, run_hooks};
 use crate::init::{self, ManifestFormat};
 use crate::ir::{ProvenanceLog, ResolvedConfig};
 use crate::secrets::ResolverRegistry;
@@ -117,6 +118,9 @@ pub enum Command {
 
     /// Inspect local drift and optionally emit a clean overlay manifest.
     Harvest(HarvestArgs),
+
+    /// Evaluate and run declarative package and tool installer hooks.
+    Hooks(HooksArgs),
 }
 
 /// Arguments for `agent-dots init`.
@@ -165,6 +169,10 @@ pub struct ApplyArgs {
     /// Overwrite local drift without failing.
     #[arg(long)]
     pub force: bool,
+
+    /// Skip declarative package and tool installer hooks during apply.
+    #[arg(long)]
+    pub no_hooks: bool,
 }
 
 /// Arguments for `agent-dots rollback`.
@@ -201,6 +209,36 @@ pub struct HarvestArgs {
     /// Conflict-resolution strategy for files in three-way conflict.
     #[arg(long, value_enum, default_value_t = HarvestStrategy::Merge)]
     pub strategy: HarvestStrategy,
+}
+
+/// Lifecycle stage filter for `agent-dots hooks`.
+#[derive(Debug, Clone, Copy, clap::ValueEnum)]
+pub enum HookStageArg {
+    #[value(name = "pre_apply", alias = "pre-apply")]
+    PreApply,
+    #[value(name = "post_apply", alias = "post-apply")]
+    PostApply,
+}
+
+impl From<HookStageArg> for HookStage {
+    fn from(value: HookStageArg) -> Self {
+        match value {
+            HookStageArg::PreApply => Self::PreApply,
+            HookStageArg::PostApply => Self::PostApply,
+        }
+    }
+}
+
+/// Arguments for `agent-dots hooks`.
+#[derive(Debug, Args)]
+pub struct HooksArgs {
+    /// Run idempotency probes and report planned installs without executing install_cmd.
+    #[arg(long)]
+    pub dry_run: bool,
+
+    /// Run only hooks belonging to the given lifecycle stage.
+    #[arg(long, value_enum, value_name = "STAGE")]
+    pub stage: Option<HookStageArg>,
 }
 
 #[derive(Debug, Serialize)]
@@ -455,6 +493,22 @@ pub fn execute<W: Write>(cli: Cli, out: &mut W) -> Result<()> {
             let resolved = resolver.resolve_dir(&config_dir, target_node, &context)?;
             let planned =
                 collect_planned_files(&resolved, &target_dir, cli.global.harness.as_deref())?;
+            let hook_policy = HookPolicy::default();
+            if !args.no_hooks && !resolved.package_hooks.is_empty() {
+                let pre_report = run_hooks(
+                    &resolved.target_node,
+                    &resolved.package_hooks,
+                    Some(HookStage::PreApply),
+                    args.dry_run,
+                    &hook_policy,
+                )?;
+                if pre_report.has_failures() {
+                    return Err(Error::HookFailure(format!(
+                        "pre_apply hook(s) failed: {}",
+                        pre_report.failed_names().join(", ")
+                    )));
+                }
+            }
             let secret_registry = ResolverRegistry::with_defaults();
             let report = run_apply(
                 &resolved,
@@ -466,6 +520,21 @@ pub fn execute<W: Write>(cli: Cli, out: &mut W) -> Result<()> {
                 args.dry_run,
                 args.force,
             )?;
+            if !args.no_hooks && !resolved.package_hooks.is_empty() {
+                let post_report = run_hooks(
+                    &resolved.target_node,
+                    &resolved.package_hooks,
+                    Some(HookStage::PostApply),
+                    args.dry_run,
+                    &hook_policy,
+                )?;
+                if post_report.has_failures() {
+                    return Err(Error::HookFailure(format!(
+                        "post_apply hook(s) failed: {}",
+                        post_report.failed_names().join(", ")
+                    )));
+                }
+            }
 
             if cli.global.json {
                 let rendered = serde_json::to_string_pretty(&report)?;
@@ -636,6 +705,58 @@ pub fn execute<W: Write>(cli: Cli, out: &mut W) -> Result<()> {
                         },
                     )?;
                 }
+            }
+            Ok(())
+        }
+        Command::Hooks(args) => {
+            let target_node = cli.global.node.as_deref().ok_or_else(|| {
+                Error::Resolution(ResolutionError::TargetNodeNotFound {
+                    node_id: "<missing --node argument>".to_owned(),
+                })
+            })?;
+            let config_dir = cli.global.resolve_config_dir();
+            let context = cli.global.build_eval_context();
+            let resolver = Resolver::new();
+            let resolved = resolver.resolve_dir(&config_dir, target_node, &context)?;
+            let stage_filter = args.stage.map(HookStage::from);
+            let policy = HookPolicy::default();
+            let report = run_hooks(
+                &resolved.target_node,
+                &resolved.package_hooks,
+                stage_filter,
+                args.dry_run,
+                &policy,
+            )?;
+
+            if cli.global.json {
+                let rendered = serde_json::to_string_pretty(&report)?;
+                writeln!(out, "{rendered}").map_err(|source| Error::Io {
+                    path: PathBuf::from("<stdout>"),
+                    source,
+                })?;
+            } else {
+                for entry in &report.entries {
+                    let outcome = match entry.outcome {
+                        HookOutcome::AlreadyInstalled => "already_installed",
+                        HookOutcome::WouldInstall => "would_install",
+                        HookOutcome::Installed => "installed",
+                        HookOutcome::Failed => "failed",
+                        HookOutcome::Skipped => "skipped",
+                    };
+                    writeln!(out, "{outcome} [{}] {}", entry.stage, entry.name).map_err(
+                        |source| Error::Io {
+                            path: PathBuf::from("<stdout>"),
+                            source,
+                        },
+                    )?;
+                }
+            }
+
+            if report.has_failures() {
+                return Err(Error::HookFailure(format!(
+                    "hook(s) failed: {}",
+                    report.failed_names().join(", ")
+                )));
             }
             Ok(())
         }

@@ -56,6 +56,9 @@ pub enum Error {
     #[error("trust boundary violation: {0}")]
     TrustBoundary(String),
 
+    #[error("package hook failed: {0}")]
+    HookFailure(String),
+
     #[error("command '{command}' is not yet implemented")]
     NotImplemented { command: &'static str },
 }
@@ -69,6 +72,7 @@ impl Error {
             | Self::AlreadyExists { .. }
             | Self::Serialization(_)
             | Self::Frontend(_)
+            | Self::HookFailure(_)
             | Self::NotImplemented { .. } => exit_code::RUNTIME_ERROR,
             Self::DriftOrConflict(_) => exit_code::DRIFT_OR_CONFLICT,
             Self::Resolution(_) => exit_code::RESOLUTION_ERROR,

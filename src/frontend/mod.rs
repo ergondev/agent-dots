@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 pub use json::JsonFrontend;
 pub use raw::{
-    EnvValue, ListOp, Priority, RawDotfile, RawEntry, RawHook, RawInstructionSection,
+    EnvValue, HookStage, ListOp, Priority, RawDotfile, RawEntry, RawHook, RawInstructionSection,
     RawListMutation, RawMcpServer, RawMeta, RawNode, RawOverlay, RawPackageHook, RawPermissions,
     RawSelectors, RawSetting, SUPPORTED_SCHEMA_VERSION, ScalarValue, SecretRef, SourceSpan,
     Tombstone, TrustZone,

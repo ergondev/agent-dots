@@ -469,6 +469,26 @@ pub struct RawDotfile {
     pub resurrect: bool,
 }
 
+/// Lifecycle stage at which a package or tool installer hook runs.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum HookStage {
+    PreApply,
+    #[default]
+    PostApply,
+}
+
+impl fmt::Display for HookStage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::PreApply => write!(f, "pre_apply"),
+            Self::PostApply => write!(f, "post_apply"),
+        }
+    }
+}
+
 /// Package or tool installer hook declaration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -476,6 +496,8 @@ pub struct RawPackageHook {
     pub name: String,
     pub check_cmd: String,
     pub install_cmd: String,
+    #[serde(default)]
+    pub stage: HookStage,
     #[serde(default, skip_serializing_if = "RawSelectors::is_empty")]
     pub selectors: RawSelectors,
     #[serde(default)]
