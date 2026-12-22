@@ -33,6 +33,19 @@ pub use opencode::OpenCodeAdapter;
 pub use pi::PiAdapter;
 pub use zcode::ZCodeAdapter;
 
+/// Scope controlling where harness output files are written relative to `target_dir`.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum TargetScope {
+    /// Write harness files at the project root (default, backward-compatible).
+    #[default]
+    Project,
+    /// Write harness files into each harness's user home subdirectory.
+    User,
+}
+
 /// Format of a projected target file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -170,6 +183,34 @@ impl AdapterRegistry {
     }
 }
 
+/// Remap a relative harness output path according to `scope`.
+///
+/// In [`TargetScope::Project`] (default), paths are returned unchanged.
+/// In [`TargetScope::User`], top-level harness files are placed inside each harness's
+/// user home subdirectory.
+#[must_use]
+pub fn scope_target_path(harness: &str, rel_path: &Path, scope: TargetScope) -> PathBuf {
+    if scope == TargetScope::Project || rel_path.is_absolute() {
+        return rel_path.to_path_buf();
+    }
+    let Some(s) = rel_path.to_str() else {
+        return rel_path.to_path_buf();
+    };
+    match (harness, s) {
+        ("claude", "CLAUDE.md") => PathBuf::from(".claude/CLAUDE.md"),
+        ("codex", "AGENTS.md") => PathBuf::from(".codex/AGENTS.md"),
+        ("codex", "config.toml") => PathBuf::from(".codex/config.toml"),
+        ("codex", "hooks.json") => PathBuf::from(".codex/hooks.json"),
+        ("gemini", "GEMINI.md") => PathBuf::from(".gemini/GEMINI.md"),
+        ("opencode", "AGENTS.md") => PathBuf::from(".config/opencode/AGENTS.md"),
+        ("opencode", "opencode.json") => PathBuf::from(".config/opencode/opencode.json"),
+        ("kimi", "AGENTS.md") => PathBuf::from(".kimi/AGENTS.md"),
+        ("crush", "CRUSH.md") => PathBuf::from(".crush/CRUSH.md"),
+        ("crush", ".crush.json") => PathBuf::from(".crush/.crush.json"),
+        _ => rel_path.to_path_buf(),
+    }
+}
+
 /// Render Markdown instruction sections deterministically.
 #[must_use]
 pub fn render_markdown(instructions: &[InstructionSection]) -> String {
@@ -179,10 +220,15 @@ pub fn render_markdown(instructions: &[InstructionSection]) -> String {
             out.push('\n');
         }
         if let Some(heading) = &section.heading {
-            out.push_str("## ");
-            out.push_str(heading.trim());
-            out.push('\n');
-            out.push('\n');
+            let trimmed = heading.trim();
+            if !trimmed.is_empty() {
+                if !trimmed.starts_with('#') {
+                    out.push_str("## ");
+                }
+                out.push_str(trimmed);
+                out.push('\n');
+                out.push('\n');
+            }
         }
         out.push_str(section.content.trim_end());
         out.push('\n');
