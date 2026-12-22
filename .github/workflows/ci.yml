@@ -1,0 +1,115 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  changes:
+    name: Detect changed files
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      rust: ${{ steps.filter.outputs.rust }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          filter: blob:none
+
+      - name: Check for Rust or build-relevant changes
+        id: filter
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            base="${{ github.event.pull_request.base.sha }}"
+            head="${{ github.event.pull_request.head.sha }}"
+            changed="$(git diff --name-only "${base}" "${head}")"
+          else
+            before="${{ github.event.before }}"
+            if [ "${before}" = "0000000000000000000000000000000000000000" ] || ! git cat-file -e "${before}^{commit}" 2>/dev/null; then
+              echo "rust=true" >> "${GITHUB_OUTPUT}"
+              exit 0
+            fi
+            changed="$(git diff --name-only "${before}" "${{ github.sha }}")"
+          fi
+
+          if echo "${changed}" | grep -Eq '^(src/|tests/|Cargo\.toml$|Cargo\.lock$|\.github/workflows/ci\.yml$)'; then
+            echo "rust=true" >> "${GITHUB_OUTPUT}"
+          else
+            echo "rust=false" >> "${GITHUB_OUTPUT}"
+          fi
+
+  rust-checks:
+    name: Rust checks
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo registry and build artifacts
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Run tests
+        run: cargo test --all-targets
+
+  ci-gate:
+    name: CI gate
+    needs: [changes, rust-checks]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Verify required checks
+        shell: bash
+        run: |
+          set -euo pipefail
+          changes_result="${{ needs.changes.result }}"
+          rust_result="${{ needs.rust-checks.result }}"
+
+          if [ "${changes_result}" != "success" ]; then
+            echo "Change detection failed with result: ${changes_result}"
+            exit 1
+          fi
+
+          if [ "${rust_result}" = "success" ] || [ "${rust_result}" = "skipped" ]; then
+            echo "CI gate passed (rust-checks: ${rust_result})."
+            exit 0
+          fi
+
+          echo "Rust checks failed with result: ${rust_result}"
+          exit 1
