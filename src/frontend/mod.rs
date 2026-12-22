@@ -1,0 +1,340 @@
+//! Multi-format manifest frontends (TOML, YAML, JSON) and format-agnostic AST types.
+
+pub mod json;
+pub mod raw;
+pub mod toml;
+pub mod yaml;
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+pub use json::JsonFrontend;
+pub use raw::{
+    EnvValue, ListOp, Priority, RawDotfile, RawEntry, RawHook, RawInstructionSection,
+    RawListMutation, RawMcpServer, RawMeta, RawNode, RawOverlay, RawPackageHook, RawPermissions,
+    RawSelectors, RawSetting, SUPPORTED_SCHEMA_VERSION, ScalarValue, SecretRef, SourceSpan,
+    Tombstone, TrustZone,
+};
+pub use toml::TomlFrontend;
+pub use yaml::YamlFrontend;
+
+/// Errors produced when dispatching or parsing manifest files.
+#[derive(Debug, thiserror::Error)]
+pub enum FrontendError {
+    #[error("failed to read manifest {path}: {source}")]
+    Io {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+
+    #[error("manifest path has no file extension: {path}")]
+    MissingExtension { path: PathBuf },
+
+    #[error("unsupported manifest extension '.{extension}' for {path}")]
+    UnsupportedExtension { path: PathBuf, extension: String },
+
+    #[error("{format} parse error at {span}: {message}")]
+    Parse {
+        format: &'static str,
+        span: SourceSpan,
+        message: String,
+    },
+
+    #[error("unsupported schema_version {version} in {path} (supported: {supported})")]
+    UnsupportedSchemaVersion {
+        path: PathBuf,
+        version: u32,
+        supported: u32,
+    },
+
+    #[error("manifest node id must not be empty in {path}")]
+    EmptyNodeId { path: PathBuf },
+
+    #[error("invalid field '{key_path}' in {path}: {message}")]
+    InvalidField {
+        path: PathBuf,
+        key_path: String,
+        message: String,
+    },
+}
+
+/// Pluggable parser frontend turning a manifest text format into a canonical [`RawNode`].
+pub trait ManifestFrontend: Send + Sync {
+    /// File extensions handled by this frontend (lowercase, without leading dot).
+    fn extensions(&self) -> &'static [&'static str];
+
+    /// Parse raw UTF-8 source text into a canonical [`RawNode`].
+    fn parse(&self, source_path: &Path, input: &str) -> Result<RawNode, FrontendError>;
+}
+
+/// Registry dispatching manifest paths to registered [`ManifestFrontend`] implementations.
+#[derive(Clone)]
+pub struct FrontendRegistry {
+    frontends: Vec<Arc<dyn ManifestFrontend>>,
+    by_extension: BTreeMap<String, usize>,
+}
+
+impl std::fmt::Debug for FrontendRegistry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FrontendRegistry")
+            .field("extensions", &self.by_extension.keys().collect::<Vec<_>>())
+            .finish()
+    }
+}
+
+impl Default for FrontendRegistry {
+    fn default() -> Self {
+        Self::with_defaults()
+    }
+}
+
+impl FrontendRegistry {
+    /// Create an empty [`FrontendRegistry`] with no registered parsers.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            frontends: Vec::new(),
+            by_extension: BTreeMap::new(),
+        }
+    }
+
+    /// Create a [`FrontendRegistry`] preloaded with TOML, YAML (`.yaml`/`.yml`), and JSON frontends.
+    #[must_use]
+    pub fn with_defaults() -> Self {
+        let mut registry = Self::new();
+        registry.register(TomlFrontend);
+        registry.register(YamlFrontend);
+        registry.register(JsonFrontend);
+        registry
+    }
+
+    /// Register a [`ManifestFrontend`] for all of its declared extensions.
+    ///
+    /// Re-registering an existing extension replaces the previous handler for that extension.
+    pub fn register<F>(&mut self, frontend: F)
+    where
+        F: ManifestFrontend + 'static,
+    {
+        let idx = self.frontends.len();
+        let exts = frontend.extensions();
+        self.frontends.push(Arc::new(frontend));
+        for ext in exts {
+            let normalized = normalize_extension(ext);
+            if !normalized.is_empty() {
+                self.by_extension.insert(normalized, idx);
+            }
+        }
+    }
+
+    /// Return the sorted list of registered file extensions (without leading dot).
+    #[must_use]
+    pub fn supported_extensions(&self) -> Vec<&str> {
+        self.by_extension.keys().map(String::as_str).collect()
+    }
+
+    /// Look up the frontend registered for `extension` (case-insensitive, optional leading dot).
+    #[must_use]
+    pub fn frontend_for_extension(&self, extension: &str) -> Option<&dyn ManifestFrontend> {
+        let normalized = normalize_extension(extension);
+        let &idx = self.by_extension.get(&normalized)?;
+        self.frontends.get(idx).map(Arc::as_ref)
+    }
+
+    /// Resolve the frontend matching `path`'s file extension.
+    pub fn frontend_for_path(&self, path: &Path) -> Result<&dyn ManifestFrontend, FrontendError> {
+        let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+            return Err(FrontendError::MissingExtension {
+                path: path.to_path_buf(),
+            });
+        };
+        let normalized = normalize_extension(ext);
+        self.frontend_for_extension(&normalized).ok_or_else(|| {
+            FrontendError::UnsupportedExtension {
+                path: path.to_path_buf(),
+                extension: normalized,
+            }
+        })
+    }
+
+    /// Parse `input` using the frontend registered for `source_path`'s extension.
+    pub fn parse_str(&self, source_path: &Path, input: &str) -> Result<RawNode, FrontendError> {
+        let frontend = self.frontend_for_path(source_path)?;
+        frontend.parse(source_path, input)
+    }
+
+    /// Read `source_path` from disk as UTF-8 and parse it using the matching frontend.
+    pub fn parse_file(&self, source_path: &Path) -> Result<RawNode, FrontendError> {
+        let frontend = self.frontend_for_path(source_path)?;
+        let input = fs::read_to_string(source_path).map_err(|source| FrontendError::Io {
+            path: source_path.to_path_buf(),
+            source,
+        })?;
+        frontend.parse(source_path, &input)
+    }
+}
+
+fn normalize_extension(ext: &str) -> String {
+    ext.trim().trim_start_matches('.').to_ascii_lowercase()
+}
+
+pub(crate) fn byte_offset_to_line(input: &str, byte_offset: usize) -> usize {
+    let clamped = byte_offset.min(input.len());
+    input[..clamped].bytes().filter(|&b| b == b'\n').count() + 1
+}
+
+pub(crate) fn finalize_node(
+    mut node: RawNode,
+    source_path: &Path,
+    input: &str,
+) -> Result<RawNode, FrontendError> {
+    if node.schema_version != SUPPORTED_SCHEMA_VERSION {
+        return Err(FrontendError::UnsupportedSchemaVersion {
+            path: source_path.to_path_buf(),
+            version: node.schema_version,
+            supported: SUPPORTED_SCHEMA_VERSION,
+        });
+    }
+
+    if node.id.trim().is_empty() {
+        return Err(FrontendError::EmptyNodeId {
+            path: source_path.to_path_buf(),
+        });
+    }
+
+    for (idx, parent) in node.extends.iter().enumerate() {
+        if parent.trim().is_empty() {
+            return Err(FrontendError::InvalidField {
+                path: source_path.to_path_buf(),
+                key_path: format!("extends[{idx}]"),
+                message: "parent node id must not be empty".to_owned(),
+            });
+        }
+    }
+
+    validate_instructions(source_path, "", &node.instructions)?;
+    for (idx, overlay) in node.overlays.iter().enumerate() {
+        validate_instructions(
+            source_path,
+            &format!("overlays[{idx}]."),
+            &overlay.instructions,
+        )?;
+    }
+
+    node.populate_spans(source_path, input);
+    Ok(node)
+}
+
+fn validate_instructions(
+    source_path: &Path,
+    prefix: &str,
+    sections: &[RawInstructionSection],
+) -> Result<(), FrontendError> {
+    for (idx, section) in sections.iter().enumerate() {
+        let key_path = format!("{prefix}instructions[{idx}]");
+        if section.id.trim().is_empty() {
+            return Err(FrontendError::InvalidField {
+                path: source_path.to_path_buf(),
+                key_path,
+                message: "instruction section id must not be empty".to_owned(),
+            });
+        }
+        if section.tombstone && section.content.is_some() {
+            return Err(FrontendError::InvalidField {
+                path: source_path.to_path_buf(),
+                key_path,
+                message: "tombstoned instruction section must not also specify content".to_owned(),
+            });
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_registry_supports_toml_yaml_yml_json() {
+        let registry = FrontendRegistry::with_defaults();
+        assert_eq!(
+            registry.supported_extensions(),
+            vec!["json", "toml", "yaml", "yml"]
+        );
+        assert!(registry.frontend_for_extension("TOML").is_some());
+        assert!(registry.frontend_for_extension(".yaml").is_some());
+        assert!(registry.frontend_for_extension("YML").is_some());
+        assert!(registry.frontend_for_extension("json").is_some());
+        assert!(registry.frontend_for_extension("kdl").is_none());
+    }
+
+    #[test]
+    fn registry_rejects_missing_and_unsupported_extensions() {
+        let registry = FrontendRegistry::with_defaults();
+        let missing = registry.frontend_for_path(Path::new("nodes/base/default"));
+        assert!(matches!(
+            missing,
+            Err(FrontendError::MissingExtension { .. })
+        ));
+
+        let unsupported = registry.frontend_for_path(Path::new("nodes/base/default.kdl"));
+        assert!(matches!(
+            unsupported,
+            Err(FrontendError::UnsupportedExtension { ref extension, .. }) if extension == "kdl"
+        ));
+    }
+
+    #[test]
+    fn secret_ref_parsing_handles_valid_and_invalid_uris() {
+        assert_eq!(SecretRef::parse_uri("plain-value"), Ok(None));
+        assert_eq!(
+            SecretRef::parse_uri("secret://cloudwarden/momento_ro_token"),
+            Ok(Some(SecretRef {
+                store: "cloudwarden".to_owned(),
+                key: "momento_ro_token".to_owned(),
+            }))
+        );
+        assert_eq!(
+            SecretRef::parse_uri("secret://1password/vault/item/field"),
+            Ok(Some(SecretRef {
+                store: "1password".to_owned(),
+                key: "vault/item/field".to_owned(),
+            }))
+        );
+        assert!(SecretRef::parse_uri("secret://").is_err());
+        assert!(SecretRef::parse_uri("secret://cloudwarden").is_err());
+        assert!(SecretRef::parse_uri("secret://cloudwarden/").is_err());
+        assert!(SecretRef::parse_uri("secret:///key").is_err());
+        assert!(SecretRef::parse_uri("secret://bad store/key").is_err());
+        assert!(SecretRef::parse_uri("secret://store/bad key").is_err());
+    }
+
+    #[test]
+    fn custom_frontend_registration_overrides_extension() {
+        struct DummyFrontend;
+        impl ManifestFrontend for DummyFrontend {
+            fn extensions(&self) -> &'static [&'static str] {
+                &["kdl"]
+            }
+
+            fn parse(&self, source_path: &Path, _input: &str) -> Result<RawNode, FrontendError> {
+                Err(FrontendError::Parse {
+                    format: "kdl",
+                    span: SourceSpan::root(source_path),
+                    message: "not implemented".to_owned(),
+                })
+            }
+        }
+
+        let mut registry = FrontendRegistry::with_defaults();
+        registry.register(DummyFrontend);
+        assert!(registry.frontend_for_extension("kdl").is_some());
+        let err = registry.parse_str(Path::new("node.kdl"), "");
+        assert!(matches!(
+            err,
+            Err(FrontendError::Parse { format: "kdl", .. })
+        ));
+    }
+}

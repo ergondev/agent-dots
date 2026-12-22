@@ -6,6 +6,7 @@ use sha2::{Digest, Sha256};
 
 pub mod cli;
 pub mod error;
+pub mod frontend;
 pub mod init;
 
 pub use error::{Error, Result, exit_code};

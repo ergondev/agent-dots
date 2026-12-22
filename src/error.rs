@@ -35,6 +35,9 @@ pub enum Error {
     #[error("JSON serialization error: {0}")]
     Serialization(#[from] serde_json::Error),
 
+    #[error("manifest frontend error: {0}")]
+    Frontend(#[from] crate::frontend::FrontendError),
+
     #[error("drift or conflict detected: {0}")]
     DriftOrConflict(String),
 
@@ -59,6 +62,7 @@ impl Error {
             Self::Io { .. }
             | Self::AlreadyExists { .. }
             | Self::Serialization(_)
+            | Self::Frontend(_)
             | Self::NotImplemented { .. } => exit_code::RUNTIME_ERROR,
             Self::DriftOrConflict(_) => exit_code::DRIFT_OR_CONFLICT,
             Self::Resolution(_) => exit_code::RESOLUTION_ERROR,
