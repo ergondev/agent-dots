@@ -12,8 +12,8 @@ use crate::init::{self, ManifestFormat};
 use crate::ir::{ProvenanceLog, ResolvedConfig};
 use crate::secrets::ResolverRegistry;
 use crate::sync::{
-    HarvestStrategy, collect_planned_files, execute_rollback, list_generations, run_apply,
-    run_diff, run_harvest,
+    HarvestStrategy, collect_planned_files, execute_rollback, list_generations,
+    run_apply_with_patterns, run_diff_with_patterns, run_harvest,
 };
 
 /// Top-level CLI entrypoint for `agent-dots`.
@@ -43,6 +43,14 @@ pub struct GlobalArgs {
         value_name = "PATH"
     )]
     pub config_dir: Option<PathBuf>,
+
+    /// Additional overlay manifest directories loaded alongside --config-dir (repeatable).
+    #[arg(long = "overlay-dir", global = true, value_name = "PATH")]
+    pub overlay_dirs: Vec<PathBuf>,
+
+    /// Disallowed private URL pattern checked on public-tagged nodes (repeatable).
+    #[arg(long = "private-url-pattern", global = true, value_name = "PATTERN")]
+    pub private_url_patterns: Vec<String>,
 
     /// Directory for four-state DB and rollback generations (default: $XDG_STATE_HOME/agent-dots).
     #[arg(long, global = true, env = "AGENT_DOTS_STATE_DIR", value_name = "PATH")]
@@ -412,7 +420,12 @@ pub fn execute<W: Write>(cli: Cli, out: &mut W) -> Result<()> {
             let config_dir = cli.global.resolve_config_dir();
             let context = cli.global.build_eval_context();
             let resolver = Resolver::new();
-            let resolved = resolver.resolve_dir(&config_dir, target_node, &context)?;
+            let resolved = resolver.resolve_dirs(
+                &config_dir,
+                &cli.global.overlay_dirs,
+                target_node,
+                &context,
+            )?;
 
             if cli.global.json {
                 let filtered = resolved
@@ -450,10 +463,21 @@ pub fn execute<W: Write>(cli: Cli, out: &mut W) -> Result<()> {
             let target_dir = cli.global.resolve_target_dir();
             let context = cli.global.build_eval_context();
             let resolver = Resolver::new();
-            let resolved = resolver.resolve_dir(&config_dir, target_node, &context)?;
+            let resolved = resolver.resolve_dirs(
+                &config_dir,
+                &cli.global.overlay_dirs,
+                target_node,
+                &context,
+            )?;
             let planned =
                 collect_planned_files(&resolved, &target_dir, cli.global.harness.as_deref())?;
-            let report = run_diff(&resolved, &planned, &state_dir, Some(&config_dir))?;
+            let report = run_diff_with_patterns(
+                &resolved,
+                &planned,
+                &state_dir,
+                Some(&config_dir),
+                &cli.global.private_url_patterns,
+            )?;
 
             if cli.global.json {
                 let rendered = serde_json::to_string_pretty(&report)?;
@@ -490,7 +514,12 @@ pub fn execute<W: Write>(cli: Cli, out: &mut W) -> Result<()> {
             let target_dir = cli.global.resolve_target_dir();
             let context = cli.global.build_eval_context();
             let resolver = Resolver::new();
-            let resolved = resolver.resolve_dir(&config_dir, target_node, &context)?;
+            let resolved = resolver.resolve_dirs(
+                &config_dir,
+                &cli.global.overlay_dirs,
+                target_node,
+                &context,
+            )?;
             let planned =
                 collect_planned_files(&resolved, &target_dir, cli.global.harness.as_deref())?;
             let hook_policy = HookPolicy::default();
@@ -510,7 +539,7 @@ pub fn execute<W: Write>(cli: Cli, out: &mut W) -> Result<()> {
                 }
             }
             let secret_registry = ResolverRegistry::with_defaults();
-            let report = run_apply(
+            let report = run_apply_with_patterns(
                 &resolved,
                 &planned,
                 &target_dir,
@@ -519,6 +548,7 @@ pub fn execute<W: Write>(cli: Cli, out: &mut W) -> Result<()> {
                 &secret_registry,
                 args.dry_run,
                 args.force,
+                &cli.global.private_url_patterns,
             )?;
             if !args.no_hooks && !resolved.package_hooks.is_empty() {
                 let post_report = run_hooks(
@@ -638,7 +668,12 @@ pub fn execute<W: Write>(cli: Cli, out: &mut W) -> Result<()> {
             let target_dir = cli.global.resolve_target_dir();
             let context = cli.global.build_eval_context();
             let resolver = Resolver::new();
-            let resolved = resolver.resolve_dir(&config_dir, target_node, &context)?;
+            let resolved = resolver.resolve_dirs(
+                &config_dir,
+                &cli.global.overlay_dirs,
+                target_node,
+                &context,
+            )?;
             let planned =
                 collect_planned_files(&resolved, &target_dir, cli.global.harness.as_deref())?;
             let write_overlay = if args.dry_run {
@@ -717,7 +752,12 @@ pub fn execute<W: Write>(cli: Cli, out: &mut W) -> Result<()> {
             let config_dir = cli.global.resolve_config_dir();
             let context = cli.global.build_eval_context();
             let resolver = Resolver::new();
-            let resolved = resolver.resolve_dir(&config_dir, target_node, &context)?;
+            let resolved = resolver.resolve_dirs(
+                &config_dir,
+                &cli.global.overlay_dirs,
+                target_node,
+                &context,
+            )?;
             let stage_filter = args.stage.map(HookStage::from);
             let policy = HookPolicy::default();
             let report = run_hooks(

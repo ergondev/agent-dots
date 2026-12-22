@@ -13,8 +13,8 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::adapter::{AdapterRegistry, PlannedFile};
-use crate::frontend::TrustZone;
+use crate::adapter::{AdapterRegistry, PlannedFile, extract_planned_mode, project_dotfiles};
+use crate::frontend::{ScalarValue, TrustZone};
 use crate::ir::ResolvedConfig;
 use crate::lint::LintRunner;
 use crate::secrets::trust::{
@@ -106,7 +106,28 @@ pub fn collect_planned_files(
         }
     }
 
+    all_planned.extend(project_dotfiles(ir, target_dir)?);
+
     Ok(all_planned)
+}
+
+/// Collect disallowed private URL patterns from resolved settings and explicit CLI flags.
+#[must_use]
+pub fn collect_private_url_patterns(ir: &ResolvedConfig, extra: &[String]) -> Vec<String> {
+    let mut patterns: Vec<String> = extra
+        .iter()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if let Some(ScalarValue::String(raw)) = ir.settings.get("disallowed_private_urls") {
+        for part in raw.split(',') {
+            let trimmed = part.trim();
+            if !trimmed.is_empty() && !patterns.iter().any(|p| p == trimmed) {
+                patterns.push(trimmed.to_owned());
+            }
+        }
+    }
+    patterns
 }
 
 /// Run Phase-1 `diff`: lint, classify all planned files against live disk and `state.json`,
@@ -117,7 +138,19 @@ pub fn run_diff(
     state_dir: &Path,
     config_dir: Option<&Path>,
 ) -> Result<DiffReport> {
-    let mut lint_runner = LintRunner::new();
+    run_diff_with_patterns(ir, planned, state_dir, config_dir, &[])
+}
+
+/// Run Phase-1 `diff` with additional disallowed private URL patterns for public nodes.
+pub fn run_diff_with_patterns(
+    ir: &ResolvedConfig,
+    planned: &[PlannedFile],
+    state_dir: &Path,
+    config_dir: Option<&Path>,
+    private_url_patterns: &[String],
+) -> Result<DiffReport> {
+    let mut lint_runner = LintRunner::new()
+        .with_disallowed_private_urls(collect_private_url_patterns(ir, private_url_patterns));
     if let Some(dir) = config_dir {
         lint_runner = lint_runner.with_base_dir(dir);
     }
@@ -195,8 +228,35 @@ pub fn run_apply(
     dry_run: bool,
     force: bool,
 ) -> Result<ApplyReport> {
+    run_apply_with_patterns(
+        ir,
+        planned,
+        target_dir,
+        state_dir,
+        config_dir,
+        secret_registry,
+        dry_run,
+        force,
+        &[],
+    )
+}
+
+/// Run transactional Phase-2 `apply` with additional disallowed private URL patterns.
+#[allow(clippy::too_many_arguments)]
+pub fn run_apply_with_patterns(
+    ir: &ResolvedConfig,
+    planned: &[PlannedFile],
+    target_dir: &Path,
+    state_dir: &Path,
+    config_dir: Option<&Path>,
+    secret_registry: &ResolverRegistry,
+    dry_run: bool,
+    force: bool,
+    private_url_patterns: &[String],
+) -> Result<ApplyReport> {
     // 1. Built-in lint gate before touching any file.
-    let mut lint_runner = LintRunner::new();
+    let mut lint_runner = LintRunner::new()
+        .with_disallowed_private_urls(collect_private_url_patterns(ir, private_url_patterns));
     if let Some(dir) = config_dir {
         lint_runner = lint_runner.with_base_dir(dir);
     }
@@ -224,7 +284,10 @@ pub fn run_apply(
 
         let bytes = resolved_secret.as_bytes().to_vec();
         let after_sha256 = sha256_hex(&bytes);
-        let mode = requires_secret_mode(resolved_secret.contains_secrets(), None);
+        let mode = requires_secret_mode(
+            resolved_secret.contains_secrets(),
+            extract_planned_mode(file),
+        );
 
         let live = read_live_file(&resolved_path)?;
         let live_hash = live.as_ref().map(|(_, h)| h.as_str());

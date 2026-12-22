@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet, BinaryHeap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::frontend::{FrontendRegistry, RawNode};
+use crate::frontend::{FrontendRegistry, RawNode, TrustZone};
 use crate::ir::NodeId;
 
 use super::ResolutionError;
@@ -81,24 +81,35 @@ impl NodeGraph {
     /// Files are visited in sorted deterministic path order. Non-manifest files (extensions not
     /// registered in `registry`) and hidden directories (for example `.git`) are skipped.
     pub fn load_dir(root: &Path, registry: &FrontendRegistry) -> Result<Self, ResolutionError> {
-        if !root.exists() {
-            return Err(ResolutionError::Io {
-                path: root.to_path_buf(),
-                source: std::io::Error::new(
-                    std::io::ErrorKind::NotFound,
-                    "config directory does not exist",
-                ),
-            });
-        }
+        Self::load_dirs(&[root], registry)
+    }
 
-        let mut manifest_paths = Vec::new();
-        collect_manifest_files(root, registry, &mut manifest_paths)?;
-        manifest_paths.sort();
-
+    /// Recursively scan multiple `roots` for manifest files supported by `registry` and load them
+    /// into a single [`NodeGraph`].
+    pub fn load_dirs(
+        roots: &[&Path],
+        registry: &FrontendRegistry,
+    ) -> Result<Self, ResolutionError> {
         let mut graph = Self::new();
-        for path in manifest_paths {
-            let parsed = registry.parse_file(&path)?;
-            graph.insert(parsed)?;
+        for root in roots {
+            if !root.exists() {
+                return Err(ResolutionError::Io {
+                    path: root.to_path_buf(),
+                    source: std::io::Error::new(
+                        std::io::ErrorKind::NotFound,
+                        "config directory does not exist",
+                    ),
+                });
+            }
+
+            let mut manifest_paths = Vec::new();
+            collect_manifest_files(root, registry, &mut manifest_paths)?;
+            manifest_paths.sort();
+
+            for path in manifest_paths {
+                let parsed = registry.parse_file(&path)?;
+                graph.insert(parsed)?;
+            }
         }
         Ok(graph)
     }
@@ -151,11 +162,22 @@ impl NodeGraph {
                 });
             };
             for parent_id in &loaded.node.extends {
-                if !self.nodes.contains_key(parent_id) {
+                let Some(parent_loaded) = self.nodes.get(parent_id) else {
                     return Err(ResolutionError::MissingParent {
                         node_id: current_id.clone(),
                         source_file: loaded.source_file.clone(),
                         parent_id: parent_id.clone(),
+                    });
+                };
+                if loaded.node.meta.trust_zone == Some(TrustZone::RepoTracked)
+                    && parent_loaded.node.meta.trust_zone == Some(TrustZone::HostTrusted)
+                {
+                    return Err(ResolutionError::TrustZoneViolation {
+                        child_id: current_id.clone(),
+                        child_zone: TrustZone::RepoTracked,
+                        parent_id: parent_id.clone(),
+                        parent_zone: TrustZone::HostTrusted,
+                        source_file: loaded.source_file.clone(),
                     });
                 }
                 if !closure.contains_key(parent_id) {

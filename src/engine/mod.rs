@@ -8,7 +8,7 @@ pub mod selector;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-use crate::frontend::{FrontendError, FrontendRegistry, Priority};
+use crate::frontend::{FrontendError, FrontendRegistry, Priority, TrustZone};
 use crate::ir::provenance::priority_label;
 use crate::ir::{NodeId, ResolvedConfig};
 
@@ -76,6 +76,18 @@ pub enum ResolutionError {
     #[error("inheritance cycle detected: {}", format_cycle(cycle))]
     CycleDetected { cycle: Vec<NodeId> },
 
+    #[error(
+        "trust-zone violation: public node '{child_id}' ({child_zone:?}) at {} cannot extend private node '{parent_id}' ({parent_zone:?})",
+        source_file.display()
+    )]
+    TrustZoneViolation {
+        child_id: NodeId,
+        child_zone: TrustZone,
+        parent_id: NodeId,
+        parent_zone: TrustZone,
+        source_file: PathBuf,
+    },
+
     #[error("{0}")]
     Conflict(Box<ConflictDetail>),
 }
@@ -120,6 +132,20 @@ impl Resolver {
         NodeGraph::load_dir(config_dir, &self.registry)
     }
 
+    /// Load manifest files from `config_dir` and any `overlay_dirs` into a single [`NodeGraph`].
+    pub fn load_dirs(
+        &self,
+        config_dir: &Path,
+        overlay_dirs: &[PathBuf],
+    ) -> Result<NodeGraph, ResolutionError> {
+        let mut roots: Vec<&Path> = Vec::with_capacity(1 + overlay_dirs.len());
+        roots.push(config_dir);
+        for dir in overlay_dirs {
+            roots.push(dir.as_path());
+        }
+        NodeGraph::load_dirs(&roots, &self.registry)
+    }
+
     /// Load manifests from `config_dir` and resolve `target_node` under `context`.
     pub fn resolve_dir(
         &self,
@@ -128,6 +154,18 @@ impl Resolver {
         context: &EvalContext,
     ) -> Result<ResolvedConfig, ResolutionError> {
         let graph = self.load_dir(config_dir)?;
+        self.resolve_graph(&graph, target_node, context)
+    }
+
+    /// Load manifests from `config_dir` and `overlay_dirs` and resolve `target_node` under `context`.
+    pub fn resolve_dirs(
+        &self,
+        config_dir: &Path,
+        overlay_dirs: &[PathBuf],
+        target_node: &str,
+        context: &EvalContext,
+    ) -> Result<ResolvedConfig, ResolutionError> {
+        let graph = self.load_dirs(config_dir, overlay_dirs)?;
         self.resolve_graph(&graph, target_node, context)
     }
 
