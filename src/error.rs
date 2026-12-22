@@ -53,6 +53,9 @@ pub enum Error {
     #[error("secret resolution failed: {0}")]
     SecretResolution(String),
 
+    #[error("trust boundary violation: {0}")]
+    TrustBoundary(String),
+
     #[error("command '{command}' is not yet implemented")]
     NotImplemented { command: &'static str },
 }
@@ -69,7 +72,9 @@ impl Error {
             | Self::NotImplemented { .. } => exit_code::RUNTIME_ERROR,
             Self::DriftOrConflict(_) => exit_code::DRIFT_OR_CONFLICT,
             Self::Resolution(_) => exit_code::RESOLUTION_ERROR,
-            Self::PolicyViolation(_) | Self::LintFailure(_) => exit_code::POLICY_VIOLATION,
+            Self::PolicyViolation(_) | Self::LintFailure(_) | Self::TrustBoundary(_) => {
+                exit_code::POLICY_VIOLATION
+            }
             Self::SecretResolution(_) => exit_code::SECRET_RESOLUTION,
         }
     }

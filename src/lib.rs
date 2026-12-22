@@ -12,6 +12,7 @@ pub mod frontend;
 pub mod init;
 pub mod ir;
 pub mod lint;
+pub mod secrets;
 
 pub use error::{Error, Result, exit_code};
 
