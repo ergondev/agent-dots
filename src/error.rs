@@ -42,7 +42,7 @@ pub enum Error {
     DriftOrConflict(String),
 
     #[error("inheritance resolution failed: {0}")]
-    Resolution(String),
+    Resolution(#[from] crate::engine::ResolutionError),
 
     #[error("policy or lint check failed: {0}")]
     PolicyViolation(String),
@@ -102,7 +102,10 @@ mod tests {
             exit_code::DRIFT_OR_CONFLICT
         );
         assert_eq!(
-            Error::Resolution("cycle detected".into()).exit_code(),
+            Error::Resolution(crate::engine::ResolutionError::CycleDetected {
+                cycle: vec!["a".into(), "b".into(), "a".into()],
+            })
+            .exit_code(),
             exit_code::RESOLUTION_ERROR
         );
         assert_eq!(

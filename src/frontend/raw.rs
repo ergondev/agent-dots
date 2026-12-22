@@ -318,6 +318,8 @@ pub struct RawSelectors {
     pub harness: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub model: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
 }
 
 impl RawSelectors {
@@ -332,6 +334,7 @@ impl RawSelectors {
             && self.role.is_empty()
             && self.harness.is_empty()
             && self.model.is_empty()
+            && self.tags.is_empty()
     }
 }
 
