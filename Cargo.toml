@@ -5,6 +5,9 @@ edition = "2024"
 license = "Apache-2.0"
 description = "Object-oriented multi-harness dotfile and AI agent configuration sync"
 repository = "https://github.com/ergondev/agent-dots"
+readme = "README.md"
+keywords = ["dotfiles", "ai", "agents", "config", "sync"]
+categories = ["command-line-utilities", "development-tools"]
 
 [dependencies]
 clap = { version = "4", features = ["derive", "env"] }

@@ -36,7 +36,9 @@ user + role + host/env overlays (TOML / YAML / JSON)
 
 ## Install and Build
 
-Requires Rust (2024 edition).
+Pre-built release binaries for Linux (`x86_64`, `aarch64`), macOS (`x86_64`, `aarch64`), and Windows (`x86_64`) are published on the [GitHub Releases](https://github.com/ergondev/agent-dots/releases) page with `SHA256SUMS.txt`.
+
+To build from source, Rust (2024 edition) is required:
 
 ```bash
 cargo build --release
