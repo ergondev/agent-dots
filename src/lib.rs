@@ -4,6 +4,7 @@ use std::fmt::Write as _;
 
 use sha2::{Digest, Sha256};
 
+pub mod adapter;
 pub mod cli;
 pub mod engine;
 pub mod error;
