@@ -87,7 +87,21 @@ fn sample_ir() -> ResolvedConfig {
 #[test]
 fn registry_contains_all_default_adapters() {
     let registry = AdapterRegistry::with_defaults();
-    assert_eq!(registry.names(), vec!["claude", "codex", "gemini"]);
+    assert_eq!(
+        registry.names(),
+        vec![
+            "antigravity",
+            "claude",
+            "codex",
+            "crush",
+            "gemini",
+            "grok",
+            "kimi",
+            "opencode",
+            "pi",
+            "zcode",
+        ]
+    );
     assert!(registry.get("claude").is_some());
     assert!(registry.get("codex").is_some());
     assert!(registry.get("gemini").is_some());
