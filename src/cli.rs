@@ -11,6 +11,7 @@ use crate::error::{Error, Result, exit_code};
 use crate::hooks::{HookOutcome, HookPolicy, HookStage, run_hooks};
 use crate::init::{self, ManifestFormat};
 use crate::ir::{ProvenanceLog, ResolvedConfig};
+use crate::mcp::{McpServer, McpServerConfig, serve_tcp};
 use crate::secrets::ResolverRegistry;
 use crate::sync::{
     ExportOptions, HarvestStrategy, collect_planned_files_with_scope, execute_rollback,
@@ -133,6 +134,9 @@ pub enum Command {
 
     /// Render resolved files into an output directory without reading state or resolving secrets.
     Export(ExportArgs),
+
+    /// Run the stateless Streamable HTTP MCP server with 7-layer default-deny ACLs.
+    Mcp(McpArgs),
 }
 
 /// Arguments for `agent-dots init`.
@@ -298,6 +302,18 @@ pub struct ExportArgs {
     /// Harness output path layout relative to --out.
     #[arg(long, value_enum, default_value_t = TargetScopeArg::Project)]
     pub scope: TargetScopeArg,
+}
+
+/// Arguments for `agent-dots mcp`.
+#[derive(Debug, Args)]
+pub struct McpArgs {
+    /// Socket address to bind the stateless Streamable HTTP MCP server (e.g. 127.0.0.1:8080).
+    #[arg(long, value_name = "ADDR")]
+    pub bind: std::net::SocketAddr,
+
+    /// Path to MCP server config file (.toml, .yaml, .yml, or .json).
+    #[arg(long, value_name = "PATH")]
+    pub config: PathBuf,
 }
 
 #[derive(Debug, Serialize)]
@@ -931,6 +947,44 @@ pub fn execute<W: Write>(cli: Cli, out: &mut W) -> Result<()> {
                 })?;
             }
             Ok(())
+        }
+        Command::Mcp(args) => {
+            let config = McpServerConfig::from_file(&args.config)?;
+            let config_dir = cli.global.resolve_config_dir();
+            let state_dir = cli.global.resolve_state_dir();
+            let target_dir = cli.global.resolve_target_dir();
+            let server = McpServer::with_stderr_audit(
+                config,
+                config_dir,
+                cli.global.overlay_dirs,
+                state_dir,
+                target_dir,
+                cli.global.private_url_patterns,
+            )?;
+            if cli.global.json {
+                let payload = serde_json::json!({
+                    "event": "mcp_server_starting",
+                    "bind": args.bind.to_string(),
+                    "endpoint": "/mcp",
+                    "stateless": true,
+                });
+                let rendered = serde_json::to_string_pretty(&payload)?;
+                writeln!(out, "{rendered}").map_err(|source| Error::Io {
+                    path: PathBuf::from("<stdout>"),
+                    source,
+                })?;
+            } else {
+                writeln!(
+                    out,
+                    "Serving stateless MCP endpoint at http://{}/mcp",
+                    args.bind
+                )
+                .map_err(|source| Error::Io {
+                    path: PathBuf::from("<stdout>"),
+                    source,
+                })?;
+            }
+            serve_tcp(args.bind, server)
         }
     }
 }

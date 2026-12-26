@@ -14,12 +14,18 @@ pub mod hooks;
 pub mod init;
 pub mod ir;
 pub mod lint;
+pub mod mcp;
 pub mod secrets;
 pub mod store;
 pub mod sync;
 
 pub use error::{Error, Result, exit_code};
 pub use facade::{DotsClient, ResolveRequest, SyncOptions};
+pub use mcp::{
+    AclDecision, AclEngine, AuditSink, McpAclEffect, McpAclRule, McpAuditRecord, McpPrincipal,
+    McpRateLimitConfig, McpServer, McpServerConfig, McpTokenRecord, McpTrustZone, TokenStore,
+    serve_tcp,
+};
 pub use sync::{ExportOptions, ExportReport, ExportedFileEntry};
 
 /// Compute the lowercase hex SHA-256 digest of `bytes`.
