@@ -13,8 +13,8 @@ use crate::init::{self, ManifestFormat};
 use crate::ir::{ProvenanceLog, ResolvedConfig};
 use crate::secrets::ResolverRegistry;
 use crate::sync::{
-    HarvestStrategy, collect_planned_files_with_scope, execute_rollback, list_generations,
-    run_apply_with_patterns, run_diff_with_patterns, run_harvest,
+    ExportOptions, HarvestStrategy, collect_planned_files_with_scope, execute_rollback,
+    list_generations, run_apply_with_patterns, run_diff_with_patterns, run_export, run_harvest,
 };
 
 /// Top-level CLI entrypoint for `agent-dots`.
@@ -130,6 +130,9 @@ pub enum Command {
 
     /// Evaluate and run declarative package and tool installer hooks.
     Hooks(HooksArgs),
+
+    /// Render resolved files into an output directory without reading state or resolving secrets.
+    Export(ExportArgs),
 }
 
 /// Arguments for `agent-dots init`.
@@ -279,6 +282,22 @@ pub struct HooksArgs {
     /// Run only hooks belonging to the given lifecycle stage.
     #[arg(long, value_enum, value_name = "STAGE")]
     pub stage: Option<HookStageArg>,
+}
+
+/// Arguments for `agent-dots export`.
+#[derive(Debug, Args)]
+pub struct ExportArgs {
+    /// Destination directory where exported files are written.
+    #[arg(long, value_name = "DIR")]
+    pub out: PathBuf,
+
+    /// Emit opaque `<redacted:secret://...>` placeholders instead of rejecting `secret://` references.
+    #[arg(long)]
+    pub redact_secrets: bool,
+
+    /// Harness output path layout relative to --out.
+    #[arg(long, value_enum, default_value_t = TargetScopeArg::Project)]
+    pub scope: TargetScopeArg,
 }
 
 #[derive(Debug, Serialize)]
@@ -841,6 +860,75 @@ pub fn execute<W: Write>(cli: Cli, out: &mut W) -> Result<()> {
                     "hook(s) failed: {}",
                     report.failed_names().join(", ")
                 )));
+            }
+            Ok(())
+        }
+        Command::Export(args) => {
+            let target_node = cli.global.node.as_deref().ok_or_else(|| {
+                Error::Resolution(ResolutionError::TargetNodeNotFound {
+                    node_id: "<missing --node argument>".to_owned(),
+                })
+            })?;
+            let config_dir = cli.global.resolve_config_dir();
+            let context = cli.global.build_eval_context();
+            let resolver = Resolver::new();
+            let resolved = resolver.resolve_dirs(
+                &config_dir,
+                &cli.global.overlay_dirs,
+                target_node,
+                &context,
+            )?;
+
+            // Collect planned files against a temporary staging root so `args.out` is not
+            // created or modified if lint gates or secret checks fail.
+            let staging_root = tempfile::tempdir().map_err(|source| Error::Io {
+                path: args.out.clone(),
+                source,
+            })?;
+            let mut planned = collect_planned_files_with_scope(
+                &resolved,
+                staging_root.path(),
+                cli.global.harness.as_deref(),
+                args.scope.into(),
+            )?;
+            let staging_canon = std::fs::canonicalize(staging_root.path())
+                .unwrap_or_else(|_| staging_root.path().to_path_buf());
+            for file in &mut planned {
+                if let Ok(rel) = file.path.strip_prefix(staging_root.path()) {
+                    file.path = rel.to_path_buf();
+                } else if let Ok(rel) = file.path.strip_prefix(&staging_canon) {
+                    file.path = rel.to_path_buf();
+                }
+            }
+
+            let options = ExportOptions {
+                out_dir: args.out,
+                redact_secrets: args.redact_secrets,
+                config_dir: Some(config_dir),
+                private_url_patterns: cli.global.private_url_patterns,
+            };
+            let report = run_export(&resolved, &planned, &options)?;
+
+            if cli.global.json {
+                let rendered = serde_json::to_string_pretty(&report)?;
+                writeln!(out, "{rendered}").map_err(|source| Error::Io {
+                    path: PathBuf::from("<stdout>"),
+                    source,
+                })?;
+            } else {
+                writeln!(
+                    out,
+                    "Exported node {} to {} ({} file(s), redacted secrets: {}, manifest: {})",
+                    report.target_node,
+                    report.out_dir.display(),
+                    report.files.len(),
+                    report.redacted_secret_count,
+                    report.manifest_sha256
+                )
+                .map_err(|source| Error::Io {
+                    path: PathBuf::from("<stdout>"),
+                    source,
+                })?;
             }
             Ok(())
         }

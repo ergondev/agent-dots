@@ -8,6 +8,7 @@ pub mod adapter;
 pub mod cli;
 pub mod engine;
 pub mod error;
+pub mod facade;
 pub mod frontend;
 pub mod hooks;
 pub mod init;
@@ -18,6 +19,8 @@ pub mod store;
 pub mod sync;
 
 pub use error::{Error, Result, exit_code};
+pub use facade::{DotsClient, ResolveRequest, SyncOptions};
+pub use sync::{ExportOptions, ExportReport, ExportedFileEntry};
 
 /// Compute the lowercase hex SHA-256 digest of `bytes`.
 #[must_use]
