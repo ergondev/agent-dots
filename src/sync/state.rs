@@ -164,22 +164,69 @@ impl StateDb {
         Ok(dest)
     }
 
-    /// Look up the last-applied entry for a target path.
+    /// Look up the last-applied entry for a target path (normalizing lexical `.` / `..` segments
+    /// and checking canonicalized paths so symlinked target dirs and `./file` aliases still match).
     #[must_use]
     pub fn get(&self, path: &Path) -> Option<&ManagedFileState> {
-        self.files.get(&path.to_string_lossy().into_owned())
+        let raw_key = path.to_string_lossy();
+        if let Some(entry) = self.files.get(raw_key.as_ref()) {
+            return Some(entry);
+        }
+        let normalized = normalize_state_path(path);
+        let norm_key = normalized.to_string_lossy();
+        if let Some(entry) = self.files.get(norm_key.as_ref()) {
+            return Some(entry);
+        }
+        if let Ok(canon) = fs::canonicalize(path) {
+            let canon_key = canon.to_string_lossy();
+            if let Some(entry) = self.files.get(canon_key.as_ref()) {
+                return Some(entry);
+            }
+            for (stored_key, entry) in &self.files {
+                if let Ok(stored_canon) = fs::canonicalize(stored_key)
+                    && stored_canon == canon
+                {
+                    return Some(entry);
+                }
+            }
+        }
+        None
     }
 
     /// Record a managed file's applied state.
     pub fn record(&mut self, path: &Path, entry: ManagedFileState) {
+        let normalized = normalize_state_path(path);
         self.files
-            .insert(path.to_string_lossy().into_owned(), entry);
+            .insert(normalized.to_string_lossy().into_owned(), entry);
     }
 
     /// Remove a managed file entry from the state DB.
     pub fn remove(&mut self, path: &Path) -> Option<ManagedFileState> {
-        self.files.remove(&path.to_string_lossy().into_owned())
+        let normalized = normalize_state_path(path);
+        self.files
+            .remove(&normalized.to_string_lossy().into_owned())
+            .or_else(|| self.files.remove(&path.to_string_lossy().into_owned()))
     }
+}
+
+/// Lexically normalize a path by collapsing `.` and resolving `..` segments without requiring the
+/// path to exist on disk.
+fn normalize_state_path(path: &Path) -> PathBuf {
+    use std::path::Component;
+
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    out.push(comp.as_os_str());
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
 }
 
 /// Read an existing live file's bytes and SHA-256 hash, returning `None` if it does not exist.

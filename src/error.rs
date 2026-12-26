@@ -62,6 +62,9 @@ pub enum Error {
     #[error("store error: {0}")]
     Store(String),
 
+    #[error("mcp server error: {0}")]
+    Mcp(String),
+
     #[error("command '{command}' is not yet implemented")]
     NotImplemented { command: &'static str },
 }
@@ -77,6 +80,7 @@ impl Error {
             | Self::Frontend(_)
             | Self::HookFailure(_)
             | Self::Store(_)
+            | Self::Mcp(_)
             | Self::NotImplemented { .. } => exit_code::RUNTIME_ERROR,
             Self::DriftOrConflict(_) => exit_code::DRIFT_OR_CONFLICT,
             Self::Resolution(_) => exit_code::RESOLUTION_ERROR,

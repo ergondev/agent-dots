@@ -1,8 +1,11 @@
 //! Git repository store backend using the system `git` CLI.
 
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
@@ -12,8 +15,12 @@ use crate::{Error, Result};
 
 use super::{ConfigStore, StoreKind, StoreSyncResult, ensure_writable, resolve_within_root};
 
+/// Default maximum runtime for a single `git` subprocess invocation (60 seconds).
+pub const DEFAULT_GIT_TIMEOUT_SECS: u64 = 60;
+
 /// Commit author identity used when [`GitRepoStore::push`] creates a commit.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct GitAuthor {
     /// Author display name (`user.name`).
     pub name: String,
@@ -23,6 +30,7 @@ pub struct GitAuthor {
 
 /// Configuration for [`GitRepoStore`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct GitStoreConfig {
     /// Unique store identifier.
     pub id: String,
@@ -45,6 +53,9 @@ pub struct GitStoreConfig {
     /// Optional commit author identity.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub author: Option<GitAuthor>,
+    /// Maximum seconds to wait for a single `git` subprocess before terminating it.
+    #[serde(default = "default_git_timeout_secs")]
+    pub timeout_secs: u64,
 }
 
 fn default_branch() -> String {
@@ -57,6 +68,60 @@ const fn default_trust_zone() -> TrustZone {
 
 const fn default_shallow() -> bool {
     true
+}
+
+const fn default_git_timeout_secs() -> u64 {
+    DEFAULT_GIT_TIMEOUT_SECS
+}
+
+/// Strip `user:pass@` or `token@` userinfo from `http://`, `https://`, `ssh://`, and `git://` URLs
+/// embedded anywhere inside `input` in strictly linear O(N) time.
+#[must_use]
+pub fn sanitize_url_userinfo(input: &str) -> String {
+    const SCHEME_NAMES: &[&[u8]] = &[b"https", b"http", b"ssh", b"git"];
+
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut cursor = 0usize;
+    let mut scan = 0usize;
+
+    while scan + 3 <= bytes.len() {
+        let Some(rel_sep) = input[scan..].find("://") else {
+            break;
+        };
+        let sep_pos = scan + rel_sep;
+        let matched_scheme = SCHEME_NAMES.iter().any(|scheme| {
+            sep_pos >= scheme.len()
+                && bytes[sep_pos - scheme.len()..sep_pos].eq_ignore_ascii_case(scheme)
+        });
+        let auth_start = sep_pos + 3;
+        if !matched_scheme {
+            scan = auth_start;
+            continue;
+        }
+
+        out.push_str(&input[cursor..auth_start]);
+
+        let after_scheme = &input[auth_start..];
+        let auth_end_rel = after_scheme
+            .find(|c: char| {
+                c.is_whitespace() || matches!(c, '/' | '?' | '#' | '\'' | '"' | ')' | ']' | '>')
+            })
+            .unwrap_or(after_scheme.len());
+        let authority = &after_scheme[..auth_end_rel];
+
+        if let Some(at_pos) = authority.rfind('@') {
+            out.push_str(&authority[at_pos + 1..]);
+        } else {
+            out.push_str(authority);
+        }
+
+        cursor = auth_start + auth_end_rel;
+        scan = cursor;
+    }
+
+    out.push_str(&input[cursor..]);
+    out
 }
 
 /// [`ConfigStore`] backed by a Git remote repository and local clone cache.
@@ -78,32 +143,128 @@ impl GitRepoStore {
         &self.config
     }
 
+    /// Override the per-subprocess git timeout in seconds.
+    #[must_use]
+    pub fn with_timeout_secs(mut self, timeout_secs: u64) -> Self {
+        self.config.timeout_secs = timeout_secs.max(1);
+        self
+    }
+
     fn run_git(&self, cwd: Option<&Path>, args: &[&str]) -> Result<String> {
         let mut cmd = Command::new("git");
         if let Some(dir) = cwd {
             cmd.current_dir(dir);
         }
+        let timeout_secs = self.config.timeout_secs.max(1);
+        let low_speed_time = format!("http.lowSpeedTime={timeout_secs}");
+        // Harden every git invocation against malicious repository-local configuration
+        // (hooks, fsmonitor, ext:: protocol, askPass, editor, external diff, pager)
+        // and bound stalled HTTP remote helpers so grandchildren exit promptly.
+        cmd.args([
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "protocol.ext.allow=never",
+            "-c",
+            "core.sshCommand=ssh -oBatchMode=yes",
+            "-c",
+            "core.editor=false",
+            "-c",
+            "core.pager=cat",
+            "-c",
+            "core.askPass=false",
+            "-c",
+            "diff.external=false",
+            "-c",
+            "http.lowSpeedLimit=1",
+            "-c",
+            &low_speed_time,
+        ]);
+        cmd.env("GIT_TERMINAL_PROMPT", "0");
         cmd.args(args);
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
 
-        let output = cmd.output().map_err(|source| {
+        let mut child = cmd.spawn().map_err(|source| {
             Error::Store(format!(
                 "failed to execute git for store '{}': {source}",
                 self.config.id
             ))
         })?;
 
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-            let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-            let detail = if !stderr.is_empty() { stderr } else { stdout };
+        const MAX_GIT_OUTPUT_BYTES: u64 = 4 * 1024 * 1024;
+        let stdout_pipe = child.stdout.take();
+        let stderr_pipe = child.stderr.take();
+
+        let stdout_reader = thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(pipe) = stdout_pipe {
+                let _ = pipe.take(MAX_GIT_OUTPUT_BYTES).read_to_end(&mut buf);
+            }
+            buf
+        });
+        let stderr_reader = thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(pipe) = stderr_pipe {
+                let _ = pipe.take(MAX_GIT_OUTPUT_BYTES).read_to_end(&mut buf);
+            }
+            buf
+        });
+
+        let timeout = Duration::from_secs(timeout_secs);
+        let deadline = Instant::now() + timeout;
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        // Do not block joining pipe readers here: a killed `git` process
+                        // may have spawned a helper (e.g. `git-remote-http`) that briefly
+                        // keeps the pipe open until `http.lowSpeedTime` aborts it.
+                        drop(stdout_reader);
+                        drop(stderr_reader);
+                        return Err(Error::Store(format!(
+                            "git command timed out after {}s for store '{}'",
+                            timeout.as_secs(),
+                            self.config.id
+                        )));
+                    }
+                    thread::sleep(Duration::from_millis(20));
+                }
+                Err(source) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    drop(stdout_reader);
+                    drop(stderr_reader);
+                    return Err(Error::Store(format!(
+                        "failed to wait on git for store '{}': {source}",
+                        self.config.id
+                    )));
+                }
+            }
+        };
+
+        let stdout_bytes = stdout_reader.join().unwrap_or_default();
+        let stderr_bytes = stderr_reader.join().unwrap_or_default();
+
+        if !status.success() {
+            let stderr = String::from_utf8_lossy(&stderr_bytes).trim().to_owned();
+            let stdout = String::from_utf8_lossy(&stdout_bytes).trim().to_owned();
+            let raw_detail = if !stderr.is_empty() { stderr } else { stdout };
+            let detail = sanitize_url_userinfo(&raw_detail);
+            let sanitized_args = sanitize_url_userinfo(&args.join(" "));
             return Err(Error::Store(format!(
-                "git command failed for store '{}' ({}): {detail}",
+                "git command failed for store '{}' ({sanitized_args}): {detail}",
                 self.config.id,
-                args.join(" ")
             )));
         }
 
-        Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+        Ok(String::from_utf8_lossy(&stdout_bytes).trim().to_owned())
     }
 
     fn is_cloned(&self) -> bool {
@@ -236,7 +397,8 @@ impl ConfigStore for GitRepoStore {
             revision: Some(revision.clone()),
             summary: format!(
                 "committed and pushed {files_synced} file(s) to {}/{} ({revision})",
-                self.config.remote, self.config.branch
+                sanitize_url_userinfo(&self.config.remote),
+                self.config.branch
             ),
         })
     }

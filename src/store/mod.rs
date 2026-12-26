@@ -16,10 +16,12 @@ use crate::frontend::TrustZone;
 use crate::secrets::trust::validate_no_symlink_escape;
 use crate::{Error, Result};
 
-pub use git::{GitAuthor, GitRepoStore, GitStoreConfig};
+pub use git::{
+    DEFAULT_GIT_TIMEOUT_SECS, GitAuthor, GitRepoStore, GitStoreConfig, sanitize_url_userinfo,
+};
 pub use local::LocalFsStore;
 pub use orchestrator::{StoreEntryConfig, StoreOrchestrator, StoreStackConfig};
-pub use s3::{S3Store, S3StoreConfig};
+pub use s3::{DEFAULT_S3_CONNECT_TIMEOUT_SECS, DEFAULT_S3_TIMEOUT_SECS, S3Store, S3StoreConfig};
 
 /// Backend kind implemented by a [`ConfigStore`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -78,10 +80,20 @@ pub trait ConfigStore: Send + Sync {
     fn push(&self, message: &str) -> Result<StoreSyncResult>;
 }
 
-/// Validate that `rel_path` is a non-empty relative path with no `..` traversal components.
+/// Path segments that are always forbidden inside configuration stores to prevent Git metadata
+/// or config tampering.
+const FORBIDDEN_STORE_SEGMENTS: &[&str] = &[".git", ".gitmodules", ".gitconfig"];
+
+/// Validate that `rel_path` is a non-empty relative path with no `..` traversal components,
+/// NUL bytes, or forbidden Git metadata segments (`.git`, `.gitmodules`, `.gitconfig`).
 pub fn validate_store_rel_path(rel_path: &Path) -> Result<()> {
     if rel_path.as_os_str().is_empty() {
         return Err(Error::Store("store relative path must not be empty".into()));
+    }
+    if rel_path.to_string_lossy().contains('\0') {
+        return Err(Error::Store(
+            "store relative path must not contain NUL bytes".into(),
+        ));
     }
     if rel_path.is_absolute() {
         return Err(Error::Store(format!(
@@ -93,7 +105,19 @@ pub fn validate_store_rel_path(rel_path: &Path) -> Result<()> {
     let mut has_normal = false;
     for component in rel_path.components() {
         match component {
-            Component::Normal(_) => has_normal = true,
+            Component::Normal(seg) => {
+                let seg_str = seg.to_string_lossy();
+                if FORBIDDEN_STORE_SEGMENTS
+                    .iter()
+                    .any(|forbidden| seg_str.eq_ignore_ascii_case(forbidden))
+                {
+                    return Err(Error::Store(format!(
+                        "store path '{}' references forbidden git metadata segment '{seg_str}'",
+                        rel_path.display()
+                    )));
+                }
+                has_normal = true;
+            }
             Component::CurDir => {}
             Component::ParentDir => {
                 return Err(Error::Store(format!(
