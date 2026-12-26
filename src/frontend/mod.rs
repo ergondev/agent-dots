@@ -178,6 +178,11 @@ impl FrontendRegistry {
     }
 }
 
+/// Parse manifest text into a canonical [`RawNode`] using the default [`FrontendRegistry`].
+pub fn parse_raw_node(source_path: &Path, input: &str) -> Result<RawNode, FrontendError> {
+    FrontendRegistry::with_defaults().parse_str(source_path, input)
+}
+
 fn normalize_extension(ext: &str) -> String {
     ext.trim().trim_start_matches('.').to_ascii_lowercase()
 }

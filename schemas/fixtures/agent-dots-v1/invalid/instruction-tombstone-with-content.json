@@ -1,0 +1,11 @@
+{
+  "schema_version": 1,
+  "id": "instruction-tombstone-conflict",
+  "instructions": [
+    {
+      "id": "rules",
+      "tombstone": true,
+      "content": "Should not be allowed with tombstone"
+    }
+  ]
+}

@@ -1,0 +1,10 @@
+{
+  "schema_version": 1,
+  "id": "bundle-traversal",
+  "skills": [
+    {
+      "name": "bad-skill",
+      "source_dir": "../escape"
+    }
+  ]
+}

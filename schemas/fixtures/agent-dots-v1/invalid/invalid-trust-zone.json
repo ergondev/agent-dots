@@ -1,0 +1,7 @@
+{
+  "schema_version": 1,
+  "id": "bad-trust-zone",
+  "meta": {
+    "trust_zone": "world-writable"
+  }
+}
