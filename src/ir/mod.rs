@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 
 use crate::engine::EvalContext;
-use crate::frontend::{EnvValue, HookStage, ListOp, ScalarValue, TrustZone};
+use crate::frontend::{BundleFile, EnvValue, HookStage, ListOp, ScalarValue, TrustZone};
 
 pub use provenance::{NodeId, ProvenanceEntry, ProvenanceEvent, ProvenanceLog, SkippedEntry};
 
@@ -95,6 +95,34 @@ pub struct LintPolicy {
     pub retired_dotfiles: BTreeSet<String>,
 }
 
+/// Resolved plugin directory-tree bundle ready for harness projection.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginBundleSpec {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_dir: Option<String>,
+    #[serde(default)]
+    pub copy_only: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trust_zone: Option<TrustZone>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<BundleFile>,
+}
+
+/// Resolved skill directory-tree bundle ready for harness projection.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillBundleSpec {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_dir: Option<String>,
+    #[serde(default)]
+    pub copy_only: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trust_zone: Option<TrustZone>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<BundleFile>,
+}
+
 /// Canonical, deterministic Intermediate Representation produced by the inheritance engine.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResolvedConfig {
@@ -105,6 +133,10 @@ pub struct ResolvedConfig {
     pub instructions: Vec<InstructionSection>,
     pub permissions: PermissionSet,
     pub plugins: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub plugin_bundles: BTreeMap<String, PluginBundleSpec>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub skills: BTreeMap<String, SkillBundleSpec>,
     pub hooks: BTreeMap<String, HookSpec>,
     pub mcp_servers: BTreeMap<String, McpServerSpec>,
     pub dotfiles: BTreeMap<String, DotfileSpec>,

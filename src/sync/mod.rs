@@ -14,8 +14,8 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::adapter::{
-    AdapterRegistry, PlannedFile, TargetScope, extract_planned_mode, project_dotfiles,
-    scope_target_path,
+    AdapterRegistry, PlannedFile, TargetScope, extract_planned_mode, project_bundles,
+    project_dotfiles, scope_target_path,
 };
 use crate::frontend::{ScalarValue, TrustZone};
 use crate::ir::ResolvedConfig;
@@ -119,6 +119,8 @@ pub fn collect_planned_files_with_scope(
             file.path = full_path;
             all_planned.push(file);
         }
+
+        all_planned.extend(project_bundles(ir, name, target_dir, scope)?);
     }
 
     all_planned.extend(project_dotfiles(ir, target_dir)?);

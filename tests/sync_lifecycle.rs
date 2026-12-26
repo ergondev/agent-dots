@@ -38,6 +38,8 @@ fn minimal_ir(node: &str) -> ResolvedConfig {
         instructions: Vec::new(),
         permissions: agent_dots::ir::PermissionSet::default(),
         plugins: Vec::new(),
+        plugin_bundles: BTreeMap::new(),
+        skills: BTreeMap::new(),
         hooks: BTreeMap::new(),
         mcp_servers: BTreeMap::new(),
         dotfiles: BTreeMap::new(),

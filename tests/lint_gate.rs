@@ -20,6 +20,8 @@ fn base_config() -> ResolvedConfig {
         instructions: Vec::new(),
         permissions: PermissionSet::default(),
         plugins: Vec::new(),
+        plugin_bundles: BTreeMap::new(),
+        skills: BTreeMap::new(),
         hooks: BTreeMap::new(),
         mcp_servers: BTreeMap::new(),
         dotfiles: BTreeMap::new(),

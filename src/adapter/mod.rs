@@ -10,6 +10,7 @@ pub mod grok;
 pub mod kimi;
 pub mod opencode;
 pub mod pi;
+pub mod plugins;
 pub mod zcode;
 
 use std::collections::BTreeMap;
@@ -31,6 +32,7 @@ pub use grok::GrokAdapter;
 pub use kimi::KimiAdapter;
 pub use opencode::OpenCodeAdapter;
 pub use pi::PiAdapter;
+pub use plugins::{default_plugin_target_dir, default_skill_target_dir, project_bundles};
 pub use zcode::ZCodeAdapter;
 
 /// Scope controlling where harness output files are written relative to `target_dir`.
