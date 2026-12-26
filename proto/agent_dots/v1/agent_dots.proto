@@ -1,0 +1,257 @@
+syntax = "proto3";
+
+package agent_dots.v1;
+
+option go_package = "github.com/ergondev/agent-dots/proto/agent_dots/v1;agentdotsv1";
+
+// Trust boundary classification aligned with agent-dots v1 manifests.
+enum TrustZone {
+  TRUST_ZONE_UNSPECIFIED = 0;
+  TRUST_ZONE_HOST_TRUSTED = 1;
+  TRUST_ZONE_POD_WRITABLE = 2;
+  TRUST_ZONE_REPO_TRACKED = 3;
+}
+
+// Resolution priority tier (FORCE > NORMAL > DEFAULT).
+enum Priority {
+  PRIORITY_UNSPECIFIED = 0;
+  PRIORITY_DEFAULT = 1;
+  PRIORITY_NORMAL = 2;
+  PRIORITY_FORCE = 3;
+}
+
+// Severity level for lint and policy diagnostics.
+enum LintSeverity {
+  LINT_SEVERITY_UNSPECIFIED = 0;
+  LINT_SEVERITY_INFO = 1;
+  LINT_SEVERITY_WARNING = 2;
+  LINT_SEVERITY_ERROR = 3;
+}
+
+// Classification of filesystem drift relative to the last projected state.
+enum DriftKind {
+  DRIFT_KIND_UNSPECIFIED = 0;
+  DRIFT_KIND_ADDED = 1;
+  DRIFT_KIND_MODIFIED = 2;
+  DRIFT_KIND_DELETED = 3;
+  DRIFT_KIND_MODE_CHANGED = 4;
+}
+
+// Explicit caller identity and ACL metadata required on every RPC.
+message CallerContext {
+  // Authenticated principal or service account identifier.
+  string caller_id = 1;
+  // Optional tenant or organization boundary.
+  string tenant_id = 2;
+  // Granted authorization scopes (for example "dots:read", "dots:write", "dots:sync").
+  repeated string scopes = 3;
+  // Maximum trust zone the caller is authorized to mutate.
+  TrustZone max_trust_zone = 4;
+  // Trace or request correlation identifier.
+  string correlation_id = 5;
+  // Optional idempotency key for mutating operations.
+  string idempotency_key = 6;
+}
+
+// Target evaluation context matching manifest selectors.
+message EvalContext {
+  string os = 1;
+  string arch = 2;
+  string env = 3;
+  string host = 4;
+  string profile = 5;
+  string role = 6;
+  string harness = 7;
+  string model = 8;
+  repeated string tags = 9;
+}
+
+// Structured lint diagnostic emitted by explain, diff, apply, or mutation RPCs.
+message LintDiagnostic {
+  string code = 1;
+  LintSeverity severity = 2;
+  string message = 3;
+  string target = 4;
+  string source_path = 5;
+  uint32 line = 6;
+}
+
+// Structured drift entry describing divergence between desired and observed state.
+message DriftEntry {
+  string target_path = 1;
+  string harness = 2;
+  DriftKind kind = 3;
+  string expected_sha256 = 4;
+  string actual_sha256 = 5;
+  TrustZone trust_zone = 6;
+  string owner_node_id = 7;
+  string detail = 8;
+}
+
+// Provenance entry explaining where an effective field value originated.
+message ProvenanceEntry {
+  string key_path = 1;
+  string winning_node_id = 2;
+  Priority priority = 3;
+  string source_path = 4;
+  uint32 line = 5;
+  string value_summary = 6;
+  bool shadowed = 7;
+}
+
+// Descriptor for a single configured store layer in the resolution stack.
+message StoreLayer {
+  string id = 1;
+  string kind = 2;
+  bool read_only = 3;
+  TrustZone trust_zone = 4;
+  uint32 order = 5;
+  string location = 6;
+}
+
+// Result of synchronizing a single writable store layer.
+message StoreSyncStatus {
+  string store_id = 1;
+  bool pushed = 2;
+  string revision = 3;
+  string message = 4;
+}
+
+message ExplainRequest {
+  CallerContext caller = 1;
+  EvalContext context = 2;
+  repeated string node_ids = 3;
+  string key_path_filter = 4;
+}
+
+message ExplainResponse {
+  repeated ProvenanceEntry entries = 1;
+  repeated LintDiagnostic diagnostics = 2;
+  string ir_sha256 = 3;
+}
+
+message DiffRequest {
+  CallerContext caller = 1;
+  EvalContext context = 2;
+  repeated string harnesses = 3;
+  string target_root = 4;
+  string scope = 5;
+}
+
+message DiffResponse {
+  repeated DriftEntry drift = 1;
+  repeated LintDiagnostic diagnostics = 2;
+  bool clean = 3;
+}
+
+message ApplyRequest {
+  CallerContext caller = 1;
+  EvalContext context = 2;
+  repeated string harnesses = 3;
+  string target_root = 4;
+  string scope = 5;
+  bool dry_run = 6;
+  bool force = 7;
+}
+
+message ApplyResponse {
+  string snapshot_id = 1;
+  repeated DriftEntry applied = 2;
+  repeated LintDiagnostic diagnostics = 3;
+  bool dry_run = 4;
+}
+
+message RollbackRequest {
+  CallerContext caller = 1;
+  string snapshot_id = 2;
+  string target_root = 3;
+}
+
+message RollbackResponse {
+  string restored_snapshot_id = 1;
+  repeated string restored_paths = 2;
+  repeated LintDiagnostic diagnostics = 3;
+}
+
+message ExportRequest {
+  CallerContext caller = 1;
+  EvalContext context = 2;
+  // Target output format ("json", "yaml", or "toml").
+  string format = 3;
+  bool include_provenance = 4;
+}
+
+message ExportResponse {
+  string format = 1;
+  bytes payload = 2;
+  string payload_sha256 = 3;
+  repeated LintDiagnostic diagnostics = 4;
+}
+
+message ListLayersRequest {
+  CallerContext caller = 1;
+}
+
+message ListLayersResponse {
+  repeated StoreLayer layers = 1;
+}
+
+message AddMemoryRequest {
+  CallerContext caller = 1;
+  string store_id = 2;
+  string section_id = 3;
+  string heading = 4;
+  string content = 5;
+  Priority priority = 6;
+  bool sync_immediately = 7;
+}
+
+message AddMemoryResponse {
+  string store_id = 1;
+  string rel_path = 2;
+  repeated LintDiagnostic diagnostics = 3;
+  StoreSyncStatus sync_status = 4;
+}
+
+message UpdateRuleRequest {
+  CallerContext caller = 1;
+  string store_id = 2;
+  string node_id = 3;
+  string rule_key = 4;
+  string rule_value = 5;
+  Priority priority = 6;
+  bool tombstone = 7;
+  string reason = 8;
+  bool sync_immediately = 9;
+}
+
+message UpdateRuleResponse {
+  string store_id = 1;
+  string rel_path = 2;
+  repeated LintDiagnostic diagnostics = 3;
+  StoreSyncStatus sync_status = 4;
+}
+
+message SyncStoresRequest {
+  CallerContext caller = 1;
+  string commit_message = 2;
+  repeated string store_ids = 3;
+}
+
+message SyncStoresResponse {
+  repeated StoreSyncStatus results = 1;
+  repeated LintDiagnostic diagnostics = 2;
+}
+
+// Control-plane RPC contract for multi-harness agent-dots orchestration.
+service AgentDotsService {
+  rpc Explain(ExplainRequest) returns (ExplainResponse);
+  rpc Diff(DiffRequest) returns (DiffResponse);
+  rpc Apply(ApplyRequest) returns (ApplyResponse);
+  rpc Rollback(RollbackRequest) returns (RollbackResponse);
+  rpc Export(ExportRequest) returns (ExportResponse);
+  rpc ListLayers(ListLayersRequest) returns (ListLayersResponse);
+  rpc AddMemory(AddMemoryRequest) returns (AddMemoryResponse);
+  rpc UpdateRule(UpdateRuleRequest) returns (UpdateRuleResponse);
+  rpc SyncStores(SyncStoresRequest) returns (SyncStoresResponse);
+}

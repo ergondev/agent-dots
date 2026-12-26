@@ -1,0 +1,11 @@
+{
+  "schema_version": 1,
+  "id": "dotfile-conflict",
+  "dotfiles": {
+    "rc": {
+      "target": ".examplerc",
+      "content": "a=1",
+      "source_path": "files/examplerc"
+    }
+  }
+}

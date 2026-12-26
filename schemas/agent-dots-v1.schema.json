@@ -1,0 +1,493 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/ergondev/agent-dots/schemas/agent-dots-v1.schema.json",
+  "title": "AgentDotsNodeManifestV1",
+  "description": "Canonical JSON Schema Draft 2020-12 contract for agent-dots schema_version = 1 node manifests (RawNode).",
+  "$ref": "#/$defs/RawNode",
+  "$defs": {
+    "NonEmptyString": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "\\S"
+    },
+    "RelativePath": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^(?!/)(?!.*(?:^|/)\\.\\.(?:/|$))\\S.*$"
+    },
+    "SafeSegment": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^(?!\\.$)(?!\\.\\.$)[^/\\\\\\s][^/\\\\]*$"
+    },
+    "SecretUri": {
+      "type": "string",
+      "pattern": "^secret://[^/\\s]+/[^\\s]+$",
+      "description": "Opaque secret://<store>/<key> reference. Plaintext secrets are forbidden."
+    },
+    "Priority": {
+      "type": "string",
+      "enum": ["default", "normal", "force"],
+      "default": "normal"
+    },
+    "ListOp": {
+      "type": "string",
+      "enum": ["append", "prepend", "remove", "replace"]
+    },
+    "TrustZone": {
+      "type": "string",
+      "enum": ["host-trusted", "pod-writable", "repo-tracked"]
+    },
+    "HookStage": {
+      "type": "string",
+      "enum": ["pre_apply", "post_apply"],
+      "default": "post_apply"
+    },
+    "ScalarValue": {
+      "description": "Typed scalar value used in settings: string, secret:// URI, int64, or boolean.",
+      "anyOf": [
+        { "$ref": "#/$defs/SecretUri" },
+        {
+          "type": "string",
+          "not": { "pattern": "^secret://" }
+        },
+        {
+          "type": "integer",
+          "minimum": -9223372036854775808,
+          "maximum": 9223372036854775807
+        },
+        { "type": "boolean" }
+      ]
+    },
+    "EnvValue": {
+      "description": "Literal string or valid secret://<store>/<key> URI for environment variable maps.",
+      "anyOf": [
+        { "$ref": "#/$defs/SecretUri" },
+        {
+          "type": "string",
+          "not": { "pattern": "^secret://" }
+        }
+      ]
+    },
+    "SourceSpan": {
+      "type": "object",
+      "required": ["path", "key_path"],
+      "properties": {
+        "path": { "type": "string" },
+        "key_path": { "type": "string" },
+        "line": {
+          "type": ["integer", "null"],
+          "minimum": 0
+        }
+      }
+    },
+    "Tombstone": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["tombstone"],
+      "properties": {
+        "tombstone": { "const": true },
+        "priority": { "$ref": "#/$defs/Priority" },
+        "reason": { "type": ["string", "null"] }
+      }
+    },
+    "RawSelectors": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "os": { "type": "array", "items": { "type": "string" } },
+        "arch": { "type": "array", "items": { "type": "string" } },
+        "env": { "type": "array", "items": { "type": "string" } },
+        "host": { "type": "array", "items": { "type": "string" } },
+        "profile": { "type": "array", "items": { "type": "string" } },
+        "role": { "type": "array", "items": { "type": "string" } },
+        "harness": { "type": "array", "items": { "type": "string" } },
+        "model": { "type": "array", "items": { "type": "string" } },
+        "tags": { "type": "array", "items": { "type": "string" } }
+      }
+    },
+    "RawMeta": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "trust_zone": {
+          "anyOf": [
+            { "$ref": "#/$defs/TrustZone" },
+            { "type": "null" }
+          ]
+        },
+        "description": { "type": ["string", "null"] },
+        "tags": { "type": "array", "items": { "type": "string" } }
+      }
+    },
+    "RawSetting": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["value"],
+      "properties": {
+        "value": { "$ref": "#/$defs/ScalarValue" },
+        "priority": { "$ref": "#/$defs/Priority" },
+        "resurrect": { "type": "boolean", "default": false },
+        "tombstone": { "const": false }
+      }
+    },
+    "RawSettingEntry": {
+      "oneOf": [
+        { "$ref": "#/$defs/RawSetting" },
+        { "$ref": "#/$defs/Tombstone" }
+      ]
+    },
+    "RawListMutation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["op"],
+      "properties": {
+        "op": { "$ref": "#/$defs/ListOp" },
+        "priority": { "$ref": "#/$defs/Priority" },
+        "items": { "type": "array", "items": { "type": "string" } }
+      }
+    },
+    "RawPermissions": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "allow": {
+          "anyOf": [
+            { "$ref": "#/$defs/RawListMutation" },
+            { "type": "null" }
+          ]
+        },
+        "deny": {
+          "anyOf": [
+            { "$ref": "#/$defs/RawListMutation" },
+            { "type": "null" }
+          ]
+        },
+        "ask": {
+          "anyOf": [
+            { "$ref": "#/$defs/RawListMutation" },
+            { "type": "null" }
+          ]
+        }
+      }
+    },
+    "RawInstructionSection": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id"],
+      "properties": {
+        "id": { "$ref": "#/$defs/NonEmptyString" },
+        "heading": { "type": ["string", "null"] },
+        "content": { "type": ["string", "null"] },
+        "content_file": {
+          "anyOf": [
+            { "$ref": "#/$defs/RelativePath" },
+            { "type": "null" }
+          ]
+        },
+        "priority": { "$ref": "#/$defs/Priority" },
+        "tombstone": { "type": "boolean", "default": false },
+        "reason": { "type": ["string", "null"] }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": { "tombstone": { "const": true } },
+            "required": ["tombstone"]
+          },
+          "then": {
+            "properties": {
+              "content": { "type": "null" },
+              "content_file": { "type": "null" }
+            }
+          }
+        },
+        {
+          "not": {
+            "required": ["content", "content_file"],
+            "properties": {
+              "content": { "type": "string" },
+              "content_file": { "type": "string" }
+            }
+          }
+        }
+      ]
+    },
+    "RawHook": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["event", "command"],
+      "properties": {
+        "event": { "type": "string" },
+        "matcher": { "type": ["string", "null"] },
+        "command": { "type": "string" },
+        "action": { "type": ["string", "null"] },
+        "priority": { "$ref": "#/$defs/Priority" },
+        "resurrect": { "type": "boolean", "default": false },
+        "tombstone": { "const": false }
+      }
+    },
+    "RawHookEntry": {
+      "oneOf": [
+        { "$ref": "#/$defs/RawHook" },
+        { "$ref": "#/$defs/Tombstone" }
+      ]
+    },
+    "RawMcpServer": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["command"],
+      "properties": {
+        "command": { "type": "string" },
+        "args": { "type": "array", "items": { "type": "string" } },
+        "env": {
+          "type": "object",
+          "additionalProperties": { "$ref": "#/$defs/EnvValue" }
+        },
+        "priority": { "$ref": "#/$defs/Priority" },
+        "project_as_env": { "type": "boolean", "default": false },
+        "resurrect": { "type": "boolean", "default": false },
+        "tombstone": { "const": false }
+      }
+    },
+    "RawMcpServerEntry": {
+      "oneOf": [
+        { "$ref": "#/$defs/RawMcpServer" },
+        { "$ref": "#/$defs/Tombstone" }
+      ]
+    },
+    "RawDotfile": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["target"],
+      "properties": {
+        "target": { "type": "string" },
+        "mode": { "type": ["string", "null"] },
+        "op": {
+          "anyOf": [
+            { "$ref": "#/$defs/ListOp" },
+            { "type": "null" }
+          ]
+        },
+        "content": { "type": ["string", "null"] },
+        "source_path": {
+          "anyOf": [
+            { "$ref": "#/$defs/RelativePath" },
+            { "type": "null" }
+          ]
+        },
+        "priority": { "$ref": "#/$defs/Priority" },
+        "trust_zone": {
+          "anyOf": [
+            { "$ref": "#/$defs/TrustZone" },
+            { "type": "null" }
+          ]
+        },
+        "resurrect": { "type": "boolean", "default": false },
+        "tombstone": { "const": false }
+      },
+      "oneOf": [
+        {
+          "required": ["content"],
+          "properties": {
+            "content": { "type": "string" },
+            "source_path": { "type": "null" }
+          }
+        },
+        {
+          "required": ["source_path"],
+          "properties": {
+            "content": { "type": "null" },
+            "source_path": { "$ref": "#/$defs/RelativePath" }
+          }
+        }
+      ]
+    },
+    "RawDotfileEntry": {
+      "oneOf": [
+        { "$ref": "#/$defs/RawDotfile" },
+        { "$ref": "#/$defs/Tombstone" }
+      ]
+    },
+    "RawPackageHook": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "check_cmd", "install_cmd"],
+      "properties": {
+        "name": { "type": "string" },
+        "check_cmd": { "type": "string" },
+        "install_cmd": { "type": "string" },
+        "stage": { "$ref": "#/$defs/HookStage" },
+        "selectors": { "$ref": "#/$defs/RawSelectors" },
+        "priority": { "$ref": "#/$defs/Priority" }
+      }
+    },
+    "BundleFile": {
+      "type": "object",
+      "required": ["rel_path", "content"],
+      "properties": {
+        "rel_path": { "type": "string" },
+        "content": {
+          "type": "array",
+          "items": { "type": "integer", "minimum": 0, "maximum": 255 }
+        },
+        "mode": {
+          "type": ["integer", "null"],
+          "minimum": 0,
+          "maximum": 511
+        }
+      }
+    },
+    "RawBundle": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "source_dir"],
+      "properties": {
+        "name": { "$ref": "#/$defs/SafeSegment" },
+        "source_dir": { "$ref": "#/$defs/RelativePath" },
+        "target_dir": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "pattern": "^(?!.*(?:^|/)\\.\\.(?:/|$))\\S.*$"
+            },
+            { "type": "null" }
+          ]
+        },
+        "copy_only": { "type": ["boolean", "null"] },
+        "priority": {
+          "anyOf": [
+            { "$ref": "#/$defs/Priority" },
+            { "type": "null" }
+          ]
+        },
+        "trust_zone": {
+          "anyOf": [
+            { "$ref": "#/$defs/TrustZone" },
+            { "type": "null" }
+          ]
+        },
+        "files": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/BundleFile" }
+        }
+      }
+    },
+    "RawOverlay": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["when"],
+      "properties": {
+        "when": { "$ref": "#/$defs/RawSelectors" },
+        "settings": {
+          "type": "object",
+          "additionalProperties": { "$ref": "#/$defs/RawSettingEntry" }
+        },
+        "instructions": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/RawInstructionSection" }
+        },
+        "permissions": { "$ref": "#/$defs/RawPermissions" },
+        "plugins": {
+          "anyOf": [
+            { "$ref": "#/$defs/RawListMutation" },
+            { "type": "null" }
+          ]
+        },
+        "plugin_bundles": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/RawBundle" }
+        },
+        "skills": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/RawBundle" }
+        },
+        "hooks": {
+          "type": "object",
+          "additionalProperties": { "$ref": "#/$defs/RawHookEntry" }
+        },
+        "mcp_servers": {
+          "type": "object",
+          "additionalProperties": { "$ref": "#/$defs/RawMcpServerEntry" }
+        },
+        "dotfiles": {
+          "type": "object",
+          "additionalProperties": { "$ref": "#/$defs/RawDotfileEntry" }
+        },
+        "package_hooks": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/RawPackageHook" }
+        }
+      }
+    },
+    "RawNode": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schema_version", "id"],
+      "properties": {
+        "schema_version": { "const": 1 },
+        "id": { "$ref": "#/$defs/NonEmptyString" },
+        "extends": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/NonEmptyString" }
+        },
+        "selectors": { "$ref": "#/$defs/RawSelectors" },
+        "meta": { "$ref": "#/$defs/RawMeta" },
+        "settings": {
+          "type": "object",
+          "additionalProperties": { "$ref": "#/$defs/RawSettingEntry" }
+        },
+        "instructions": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/RawInstructionSection" }
+        },
+        "permissions": { "$ref": "#/$defs/RawPermissions" },
+        "plugins": {
+          "anyOf": [
+            { "$ref": "#/$defs/RawListMutation" },
+            { "type": "null" }
+          ]
+        },
+        "plugin_bundles": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/RawBundle" }
+        },
+        "skills": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/RawBundle" }
+        },
+        "hooks": {
+          "type": "object",
+          "additionalProperties": { "$ref": "#/$defs/RawHookEntry" }
+        },
+        "mcp_servers": {
+          "type": "object",
+          "additionalProperties": { "$ref": "#/$defs/RawMcpServerEntry" }
+        },
+        "dotfiles": {
+          "type": "object",
+          "additionalProperties": { "$ref": "#/$defs/RawDotfileEntry" }
+        },
+        "package_hooks": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/RawPackageHook" }
+        },
+        "overlays": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/RawOverlay" }
+        },
+        "source": {
+          "anyOf": [
+            { "$ref": "#/$defs/SourceSpan" },
+            { "type": "null" }
+          ]
+        },
+        "field_spans": {
+          "type": "object",
+          "additionalProperties": { "$ref": "#/$defs/SourceSpan" }
+        }
+      }
+    }
+  }
+}

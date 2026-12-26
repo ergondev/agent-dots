@@ -1,0 +1,165 @@
+{
+  "schema_version": 1,
+  "id": "workstation-full",
+  "extends": ["base-minimal", "role-engineer"],
+  "selectors": {
+    "os": ["linux"],
+    "arch": ["x86_64"],
+    "env": ["dev"],
+    "host": ["workstation-01"],
+    "profile": ["default"],
+    "role": ["engineer"],
+    "harness": ["claude", "codex"],
+    "model": ["default"],
+    "tags": ["gpu"]
+  },
+  "meta": {
+    "trust_zone": "host-trusted",
+    "description": "Full workstation node manifest exercising all v1 fields.",
+    "tags": ["workstation", "v1"]
+  },
+  "settings": {
+    "theme": {
+      "value": "dark",
+      "priority": "normal"
+    },
+    "max_retries": {
+      "value": 3,
+      "priority": "default"
+    },
+    "strict_mode": {
+      "value": true,
+      "priority": "force",
+      "resurrect": true
+    },
+    "api_token": {
+      "value": "secret://cloudwarden/agent_dots_api_token",
+      "priority": "normal"
+    }
+  },
+  "instructions": [
+    {
+      "id": "style",
+      "heading": "Coding Style",
+      "content": "Prefer minimal, well-tested changes.",
+      "priority": "normal"
+    },
+    {
+      "id": "external-guide",
+      "heading": "External Guide",
+      "content_file": "guides/conventions.md",
+      "priority": "default"
+    }
+  ],
+  "permissions": {
+    "allow": {
+      "op": "append",
+      "priority": "normal",
+      "items": ["Read", "Grep"]
+    },
+    "deny": {
+      "op": "append",
+      "priority": "force",
+      "items": ["Bash(rm -rf /:*)"]
+    },
+    "ask": {
+      "op": "replace",
+      "priority": "normal",
+      "items": ["Bash(git push:*)"]
+    }
+  },
+  "plugins": {
+    "op": "append",
+    "priority": "normal",
+    "items": ["example-plugin"]
+  },
+  "plugin_bundles": [
+    {
+      "name": "core-tools",
+      "source_dir": "bundles/core-tools",
+      "target_dir": "plugins/core-tools",
+      "copy_only": false,
+      "priority": "normal",
+      "trust_zone": "repo-tracked"
+    }
+  ],
+  "skills": [
+    {
+      "name": "review-checklist",
+      "source_dir": "skills/review-checklist",
+      "target_dir": "skills/review-checklist",
+      "copy_only": true,
+      "priority": "default",
+      "trust_zone": "pod-writable"
+    }
+  ],
+  "hooks": {
+    "pre-edit": {
+      "event": "PreToolUse",
+      "matcher": "Edit",
+      "command": "lint-check --staged",
+      "action": "warn",
+      "priority": "normal"
+    }
+  },
+  "mcp_servers": {
+    "docs": {
+      "command": "docs-mcp",
+      "args": ["--stdio"],
+      "env": {
+        "LOG_LEVEL": "info",
+        "DOCS_TOKEN": "secret://cloudwarden/docs_mcp_token"
+      },
+      "priority": "normal",
+      "project_as_env": false
+    }
+  },
+  "dotfiles": {
+    "editorconfig": {
+      "target": ".editorconfig",
+      "mode": "0644",
+      "op": "replace",
+      "content": "root = true\n",
+      "priority": "normal",
+      "trust_zone": "repo-tracked"
+    },
+    "gitconfig": {
+      "target": ".gitconfig",
+      "source_path": "files/gitconfig",
+      "priority": "default",
+      "trust_zone": "host-trusted"
+    }
+  },
+  "package_hooks": [
+    {
+      "name": "ripgrep",
+      "check_cmd": "command -v rg",
+      "install_cmd": "echo install ripgrep",
+      "stage": "pre_apply",
+      "selectors": {
+        "os": ["linux"]
+      },
+      "priority": "normal"
+    }
+  ],
+  "overlays": [
+    {
+      "when": {
+        "env": ["ci"]
+      },
+      "settings": {
+        "strict_mode": {
+          "value": true,
+          "priority": "force"
+        }
+      },
+      "hooks": {
+        "pre-edit": {
+          "tombstone": true,
+          "priority": "force",
+          "reason": "Disabled in CI overlay"
+        }
+      }
+    }
+  ]
+}
