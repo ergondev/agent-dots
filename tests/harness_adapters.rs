@@ -75,6 +75,8 @@ fn sample_ir() -> ResolvedConfig {
             ask: vec!["Bash(cargo publish)".to_string()],
         },
         plugins: vec!["rust-analyzer".to_string(), "ponytail".to_string()],
+        plugin_bundles: BTreeMap::new(),
+        skills: BTreeMap::new(),
         hooks,
         mcp_servers,
         dotfiles: BTreeMap::new(),

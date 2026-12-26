@@ -508,6 +508,56 @@ pub struct RawPackageHook {
     pub priority: Priority,
 }
 
+/// Single file captured inside a resolved plugin or skill directory bundle.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BundleFile {
+    /// Relative path using forward slashes inside the bundle root.
+    pub rel_path: String,
+    /// Raw file contents.
+    pub content: Vec<u8>,
+    /// Optional POSIX permission bits (`mode & 0o777`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<u32>,
+}
+
+/// Declarative plugin directory-tree bundle (`[[plugin_bundles]]`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RawPluginBundle {
+    pub name: String,
+    pub source_dir: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_dir: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub copy_only: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priority: Option<Priority>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trust_zone: Option<TrustZone>,
+    /// Populated by the frontend loader when resolving `source_dir` on disk.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<BundleFile>,
+}
+
+/// Declarative skill directory-tree bundle (`[[skills]]`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RawSkillBundle {
+    pub name: String,
+    pub source_dir: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_dir: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub copy_only: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priority: Option<Priority>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trust_zone: Option<TrustZone>,
+    /// Populated by the frontend loader when resolving `source_dir` on disk.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<BundleFile>,
+}
+
 /// Conditional overlay block (`[[overlays]]`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -521,6 +571,10 @@ pub struct RawOverlay {
     pub permissions: RawPermissions,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plugins: Option<RawListMutation>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub plugin_bundles: Vec<RawPluginBundle>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skills: Vec<RawSkillBundle>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub hooks: BTreeMap<String, RawEntry<RawHook>>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -551,6 +605,10 @@ pub struct RawNode {
     pub permissions: RawPermissions,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plugins: Option<RawListMutation>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub plugin_bundles: Vec<RawPluginBundle>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skills: Vec<RawSkillBundle>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub hooks: BTreeMap<String, RawEntry<RawHook>>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -618,6 +676,12 @@ impl RawNode {
         if self.plugins.is_some() {
             recorder.record("plugins", "plugins");
         }
+        for (idx, bundle) in self.plugin_bundles.iter().enumerate() {
+            recorder.record(&format!("plugin_bundles[{idx}]"), &bundle.name);
+        }
+        for (idx, skill) in self.skills.iter().enumerate() {
+            recorder.record(&format!("skills[{idx}]"), &skill.name);
+        }
         for key in self.hooks.keys() {
             recorder.record(&format!("hooks.{key}"), key);
         }
@@ -652,6 +716,12 @@ impl RawNode {
             }
             if overlay.plugins.is_some() {
                 recorder.record(&format!("{prefix}.plugins"), "plugins");
+            }
+            for (b_idx, bundle) in overlay.plugin_bundles.iter().enumerate() {
+                recorder.record(&format!("{prefix}.plugin_bundles[{b_idx}]"), &bundle.name);
+            }
+            for (s_idx, skill) in overlay.skills.iter().enumerate() {
+                recorder.record(&format!("{prefix}.skills[{s_idx}]"), &skill.name);
             }
             for key in overlay.hooks.keys() {
                 recorder.record(&format!("{prefix}.hooks.{key}"), key);

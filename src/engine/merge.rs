@@ -6,11 +6,13 @@ use std::path::PathBuf;
 
 use crate::frontend::{
     ListOp, Priority, RawDotfile, RawEntry, RawHook, RawInstructionSection, RawListMutation,
-    RawMcpServer, RawOverlay, RawPackageHook, RawPermissions, RawSetting, ScalarValue, TrustZone,
+    RawMcpServer, RawOverlay, RawPackageHook, RawPermissions, RawPluginBundle, RawSetting,
+    RawSkillBundle, ScalarValue, TrustZone,
 };
 use crate::ir::{
     DotfileSpec, HookSpec, InstructionSection, LintPolicy, McpServerSpec, NodeId, PackageHookSpec,
-    PermissionSet, ProvenanceEvent, ProvenanceLog, ResolvedConfig, SkippedEntry,
+    PermissionSet, PluginBundleSpec, ProvenanceEvent, ProvenanceLog, ResolvedConfig,
+    SkillBundleSpec, SkippedEntry,
 };
 
 use super::graph::{LinearizedGraph, LoadedNode};
@@ -68,6 +70,8 @@ struct MergeEngine<'a> {
     perm_deny: ListState,
     perm_ask: ListState,
     plugins: ListState,
+    plugin_bundles: BTreeMap<String, EntryState<PluginBundleSpec>>,
+    skills: BTreeMap<String, EntryState<SkillBundleSpec>>,
     hooks: BTreeMap<String, EntryState<HookSpec>>,
     mcp_servers: BTreeMap<String, EntryState<McpServerSpec>>,
     dotfiles: BTreeMap<String, EntryState<DotfileSpec>>,
@@ -94,6 +98,8 @@ impl<'a> MergeEngine<'a> {
             perm_deny: ListState::default(),
             perm_ask: ListState::default(),
             plugins: ListState::default(),
+            plugin_bundles: BTreeMap::new(),
+            skills: BTreeMap::new(),
             hooks: BTreeMap::new(),
             mcp_servers: BTreeMap::new(),
             dotfiles: BTreeMap::new(),
@@ -199,6 +205,18 @@ impl<'a> MergeEngine<'a> {
             )?;
         }
 
+        for (idx, bundle) in node.plugin_bundles.iter().enumerate() {
+            let span_key = format!("plugin_bundles[{idx}]");
+            let contrib = Self::contributor(loaded, &span_key);
+            self.apply_plugin_bundle(bundle, contrib)?;
+        }
+
+        for (idx, skill) in node.skills.iter().enumerate() {
+            let span_key = format!("skills[{idx}]");
+            let contrib = Self::contributor(loaded, &span_key);
+            self.apply_skill_bundle(skill, contrib)?;
+        }
+
         for (key, entry) in &node.hooks {
             let canonical = format!("hooks.{key}");
             let contrib = Self::contributor(loaded, &canonical);
@@ -260,6 +278,18 @@ impl<'a> MergeEngine<'a> {
                 mutation,
                 contrib,
             )?;
+        }
+
+        for (idx, bundle) in overlay.plugin_bundles.iter().enumerate() {
+            let span_key = format!("{prefix}plugin_bundles[{idx}]");
+            let contrib = Self::contributor(loaded, &span_key);
+            self.apply_plugin_bundle(bundle, contrib)?;
+        }
+
+        for (idx, skill) in overlay.skills.iter().enumerate() {
+            let span_key = format!("{prefix}skills[{idx}]");
+            let contrib = Self::contributor(loaded, &span_key);
+            self.apply_skill_bundle(skill, contrib)?;
         }
 
         for (key, entry) in &overlay.hooks {
@@ -433,6 +463,62 @@ impl<'a> MergeEngine<'a> {
                 contrib,
             )
         }
+    }
+
+    fn apply_plugin_bundle(
+        &mut self,
+        bundle: &RawPluginBundle,
+        contrib: Contributor,
+    ) -> Result<(), ResolutionError> {
+        let canonical = format!("plugin_bundles.{}", bundle.name);
+        let spec = PluginBundleSpec {
+            name: bundle.name.clone(),
+            target_dir: bundle.target_dir.clone(),
+            copy_only: bundle.copy_only.unwrap_or(false),
+            trust_zone: bundle.trust_zone,
+            files: bundle.files.clone(),
+        };
+        let summary = format!("{} files", spec.files.len());
+        Self::merge_map_live(
+            self.graph,
+            &mut self.plugin_bundles,
+            &mut self.provenance,
+            &bundle.name,
+            &canonical,
+            spec,
+            bundle.priority.unwrap_or_default(),
+            false,
+            summary,
+            contrib,
+        )
+    }
+
+    fn apply_skill_bundle(
+        &mut self,
+        skill: &RawSkillBundle,
+        contrib: Contributor,
+    ) -> Result<(), ResolutionError> {
+        let canonical = format!("skills.{}", skill.name);
+        let spec = SkillBundleSpec {
+            name: skill.name.clone(),
+            target_dir: skill.target_dir.clone(),
+            copy_only: skill.copy_only.unwrap_or(false),
+            trust_zone: skill.trust_zone,
+            files: skill.files.clone(),
+        };
+        let summary = format!("{} files", spec.files.len());
+        Self::merge_map_live(
+            self.graph,
+            &mut self.skills,
+            &mut self.provenance,
+            &skill.name,
+            &canonical,
+            spec,
+            skill.priority.unwrap_or_default(),
+            false,
+            summary,
+            contrib,
+        )
     }
 
     fn apply_hook(
@@ -1152,6 +1238,24 @@ impl<'a> MergeEngine<'a> {
 
         let retired_plugins: BTreeSet<String> = self.plugins.retired.into_keys().collect();
 
+        let plugin_bundles: BTreeMap<String, PluginBundleSpec> = self
+            .plugin_bundles
+            .into_iter()
+            .filter_map(|(k, state)| match state {
+                EntryState::Live { value, .. } => Some((k, value)),
+                EntryState::Tombstoned { .. } => None,
+            })
+            .collect();
+
+        let skills: BTreeMap<String, SkillBundleSpec> = self
+            .skills
+            .into_iter()
+            .filter_map(|(k, state)| match state {
+                EntryState::Live { value, .. } => Some((k, value)),
+                EntryState::Tombstoned { .. } => None,
+            })
+            .collect();
+
         let lint_policy = LintPolicy {
             max_context_bytes,
             max_memory_bytes,
@@ -1173,6 +1277,8 @@ impl<'a> MergeEngine<'a> {
                 ask: self.perm_ask.items,
             },
             plugins: self.plugins.items,
+            plugin_bundles,
+            skills,
             hooks,
             mcp_servers,
             dotfiles,
