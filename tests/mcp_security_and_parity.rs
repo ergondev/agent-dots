@@ -8,8 +8,9 @@ use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use agent_dots::frontend::TrustZone;
 use agent_dots::lint::LintSeverity;
@@ -1368,6 +1369,500 @@ fn l1_l2_l6_and_gateway_26_wire_parity() -> Result<(), Box<dyn std::error::Error
         body: ping_body.to_vec(),
     });
     assert_eq!(direct_resp.status, 403);
+
+    Ok(())
+}
+
+// ============================================================================
+// R2 High 1: dots_diff never returns live file lines across all 4 leak cases
+// ============================================================================
+#[test]
+fn r2_high1_dots_diff_never_leaks_live_file_content() -> Result<(), Box<dyn std::error::Error>> {
+    let h = spawn_sec_harness(HarnessOpts::default())?;
+    let config_dir = h._tmp.path().join("config");
+
+    // Case 1: Unmanaged live file containing DB_PASSWORD=...
+    fs::write(
+        h.target_dir.join("app.env"),
+        "DB_PASSWORD=super-secret-db-pass\n",
+    )?;
+    fs::write(
+        config_dir.join("role-unmanaged.toml"),
+        r#"
+schema_version = 1
+id = "role/unmanaged"
+
+[dotfiles.app_env]
+target = "app.env"
+content = "DB_PASSWORD=placeholder\n"
+"#,
+    )?;
+    let diff1 = post_rpc(
+        &h,
+        Some(ADMIN_TOKEN),
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 101,
+            "method": "tools/call",
+            "params": { "name": "dots_diff", "arguments": { "node": "role/unmanaged" } }
+        }),
+    )?;
+    assert_eq!(diff1.status, 200);
+    assert!(
+        !diff1.body.contains("super-secret-db-pass"),
+        "unmanaged live secret leaked in dots_diff: {}",
+        diff1.body
+    );
+
+    // Case 2: Managed secret file reached via a second node with target "./app.env"
+    fs::write(
+        config_dir.join("role-alias.toml"),
+        r#"
+schema_version = 1
+id = "role/alias"
+
+[dotfiles.app_env]
+target = "./app.env"
+content = "DB_PASSWORD=other\n"
+"#,
+    )?;
+    let diff2 = post_rpc(
+        &h,
+        Some(ADMIN_TOKEN),
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 102,
+            "method": "tools/call",
+            "params": { "name": "dots_diff", "arguments": { "node": "role/alias" } }
+        }),
+    )?;
+    assert_eq!(diff2.status, 200);
+    assert!(
+        !diff2.body.contains("super-secret-db-pass"),
+        "aliased ./app.env secret leaked in dots_diff: {}",
+        diff2.body
+    );
+
+    // Case 3: Symlinked target_dir + removed secret:// reference
+    #[cfg(unix)]
+    {
+        let real_dir = h._tmp.path().join("real-target");
+        fs::create_dir_all(&real_dir)?;
+        fs::write(real_dir.join("sym.env"), "TOKEN=symlink-secret-value-42\n")?;
+        let link_path = h.target_dir.join("linked");
+        std::os::unix::fs::symlink(&real_dir, &link_path)?;
+        fs::write(
+            config_dir.join("role-sym.toml"),
+            r#"
+schema_version = 1
+id = "role/sym"
+
+[dotfiles.sym_env]
+target = "linked/sym.env"
+content = "TOKEN=removed-ref\n"
+"#,
+        )?;
+        let diff3 = post_rpc(
+            &h,
+            Some(ADMIN_TOKEN),
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 103,
+                "method": "tools/call",
+                "params": { "name": "dots_diff", "arguments": { "node": "role/sym" } }
+            }),
+        )?;
+        assert_eq!(diff3.status, 200);
+        assert!(
+            !diff3.body.contains("symlink-secret-value-42"),
+            "symlinked target secret leaked in dots_diff: {}",
+            diff3.body
+        );
+    }
+
+    // Case 4: Planted manifest targeting .aws/credentials
+    fs::create_dir_all(h.target_dir.join(".aws"))?;
+    fs::write(
+        h.target_dir.join(".aws/credentials"),
+        "[default]\naws_secret_access_key = PLANTED_AWS_SECRET_XYZ\n",
+    )?;
+    fs::write(
+        config_dir.join("planted.toml"),
+        r#"
+schema_version = 1
+id = "role/planted"
+
+[dotfiles.aws_creds]
+target = ".aws/credentials"
+content = "[default]\n"
+"#,
+    )?;
+    let diff4 = post_rpc(
+        &h,
+        Some(EXT_TOKEN),
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 104,
+            "method": "tools/call",
+            "params": { "name": "dots_diff", "arguments": { "node": "role/planted" } }
+        }),
+    )?;
+    assert_eq!(diff4.status, 200);
+    assert!(
+        !diff4.body.contains("PLANTED_AWS_SECRET_XYZ"),
+        "planted manifest leaked .aws/credentials via dots_diff: {}",
+        diff4.body
+    );
+
+    Ok(())
+}
+
+// ============================================================================
+// R2 High 2: Failed-auth throttle never locks out valid tokens from same IP
+// ============================================================================
+#[test]
+fn r2_high2_valid_token_succeeds_after_failed_auth_flood() -> Result<(), Box<dyn std::error::Error>>
+{
+    let h = spawn_sec_harness(HarnessOpts {
+        auth_failure_rate_limit: McpRateLimitConfig {
+            max_requests: 3,
+            window_secs: 60,
+        },
+        ..HarnessOpts::default()
+    })?;
+
+    // Exhaust the per-IP failed-auth limit (3 failures -> 4th returns 429).
+    for i in 0..3 {
+        let bad = post_rpc(
+            &h,
+            Some("wrong-token"),
+            &json!({"jsonrpc": "2.0", "id": i, "method": "ping"}),
+        )?;
+        assert_eq!(bad.status, 401);
+    }
+    let throttled = post_rpc(
+        &h,
+        Some("wrong-token"),
+        &json!({"jsonrpc": "2.0", "id": 99, "method": "ping"}),
+    )?;
+    assert_eq!(throttled.status, 429);
+
+    // A valid token from the exact same loopback IP must still succeed!
+    let valid = post_rpc(
+        &h,
+        Some(ADMIN_TOKEN),
+        &json!({"jsonrpc": "2.0", "id": 100, "method": "ping"}),
+    )?;
+    assert_eq!(
+        valid.status, 200,
+        "valid token must not be locked out by unauthenticated failures: {}",
+        valid.body
+    );
+
+    Ok(())
+}
+
+// ============================================================================
+// R2 Medium 1: Linear-time URL & audit sanitization on huge repeated git://
+// ============================================================================
+#[test]
+fn r2_medium1_large_repeated_scheme_method_is_fast() -> Result<(), Box<dyn std::error::Error>> {
+    let h = spawn_sec_harness(HarnessOpts::default())?;
+    let huge_method = "git://".repeat(33_000); // ~198 KB
+
+    let started = Instant::now();
+    let resp = post_rpc(
+        &h,
+        Some(ADMIN_TOKEN),
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": huge_method
+        }),
+    )?;
+    let elapsed = started.elapsed();
+
+    assert_eq!(resp.status, 400);
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "sanitizing 198 KB repeated git:// method took too long: {elapsed:?}"
+    );
+    Ok(())
+}
+
+// ============================================================================
+// R2 Medium 2: GitRepoStore uses ssh -oBatchMode=yes (not false) for ssh://
+// ============================================================================
+#[cfg(unix)]
+#[test]
+fn r2_medium2_git_store_invokes_ssh_for_ssh_remote() -> Result<(), Box<dyn std::error::Error>> {
+    // Bind a closed local port so ssh fails fast with Connection refused instead of hanging.
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let closed_port = listener.local_addr()?.port();
+    drop(listener);
+
+    let temp = TempDir::new()?;
+    let store = GitRepoStore::new(GitStoreConfig {
+        id: "ssh-test".to_owned(),
+        remote: format!("ssh://git@127.0.0.1:{closed_port}/org/repo.git"),
+        branch: "main".to_owned(),
+        cache_dir: temp.path().join("cache"),
+        read_only: false,
+        trust_zone: TrustZone::RepoTracked,
+        shallow: true,
+        author: None,
+        timeout_secs: 5,
+    });
+    let Err(err) = store.pull() else {
+        return Err("clone from closed loopback ssh port should fail".into());
+    };
+    let msg = err.to_string();
+    assert!(
+        !msg.contains("cannot run false")
+            && (msg.contains("ssh")
+                || msg.contains("Connection refused")
+                || msg.contains("connect to host")),
+        "expected git to invoke ssh (not `false`), got error: {msg}"
+    );
+    Ok(())
+}
+
+// ============================================================================
+// R2 Medium 3: Stalled S3 store times out and never blocks unrelated local layer
+// ============================================================================
+#[test]
+fn r2_medium3_stalled_s3_times_out_and_does_not_block_local_writes()
+-> Result<(), Box<dyn std::error::Error>> {
+    // Silent TCP listener that accepts connections and never writes a byte.
+    let silent = TcpListener::bind("127.0.0.1:0")?;
+    let silent_addr = silent.local_addr()?;
+    let stop_silent = Arc::new(AtomicBool::new(false));
+    let stop_clone = Arc::clone(&stop_silent);
+    let _silent_thread = thread::spawn(move || {
+        let _ = silent.set_nonblocking(true);
+        let mut held = Vec::new();
+        while !stop_clone.load(Ordering::SeqCst) {
+            if let Ok((stream, _)) = silent.accept() {
+                held.push(stream);
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+    });
+
+    let temp = TempDir::new()?;
+    let config_dir = temp.path().join("config");
+    let local_store_dir = temp.path().join("local-store");
+    let s3_cache_dir = temp.path().join("s3-cache");
+    let state_dir = temp.path().join("state");
+    let target_dir = temp.path().join("target");
+    fs::create_dir_all(&config_dir)?;
+    fs::create_dir_all(&local_store_dir)?;
+    fs::create_dir_all(&state_dir)?;
+    fs::create_dir_all(&target_dir)?;
+
+    let cfg = McpServerConfig {
+        allowed_hosts: vec!["127.0.0.1".to_owned(), "localhost".to_owned()],
+        allowed_origins: vec![],
+        max_body_bytes: 1024 * 1024,
+        max_concurrent_connections: 32,
+        request_timeout_secs: 15,
+        drain_timeout_secs: 5,
+        rate_limit: McpRateLimitConfig {
+            max_requests: 120,
+            window_secs: 60,
+        },
+        auth_failure_rate_limit: McpRateLimitConfig {
+            max_requests: 20,
+            window_secs: 60,
+        },
+        tokens: vec![McpTokenRecord {
+            token_sha256_hex: sha256_hex(ADMIN_TOKEN.as_bytes()),
+            enabled: true,
+            principal: McpPrincipal {
+                token_id: "tok-admin".to_owned(),
+                trust_zone: McpTrustZone::InClusterPod,
+                org: "ergondev".to_owned(),
+                workspace: "sec".to_owned(),
+                pod: Some("pod-1".to_owned()),
+                agent: "admin".to_owned(),
+            },
+        }],
+        acl_rules: vec![McpAclRule {
+            id: "allow-admin-all".to_owned(),
+            effect: McpAclEffect::Allow,
+            trust_zones: vec!["in_cluster_pod".to_owned()],
+            orgs: vec!["ergondev".to_owned()],
+            workspaces: vec!["*".to_owned()],
+            pods: vec!["*".to_owned()],
+            agents: vec!["*".to_owned()],
+            tools: vec!["*".to_owned()],
+            targets: vec!["*".to_owned()],
+        }],
+        stores: StoreStackConfig {
+            stores: vec![
+                StoreEntryConfig::LocalFs {
+                    id: "local".to_owned(),
+                    path: local_store_dir,
+                    read_only: false,
+                    trust_zone: TrustZone::PodWritable,
+                },
+                StoreEntryConfig::S3 {
+                    id: "stalled-s3".to_owned(),
+                    endpoint: format!("http://{silent_addr}"),
+                    bucket: "dots".to_owned(),
+                    prefix: None,
+                    region: "us-east-1".to_owned(),
+                    access_key: None,
+                    secret_key: None,
+                    cache_dir: s3_cache_dir,
+                    read_only: false,
+                    trust_zone: TrustZone::PodWritable,
+                    connect_timeout_secs: 1,
+                    timeout_secs: 2,
+                },
+            ],
+        },
+        config_dir: Some(config_dir.clone()),
+        overlay_dirs: vec![],
+        state_dir: Some(state_dir.clone()),
+        target_dir: Some(target_dir.clone()),
+        private_url_patterns: vec![],
+        allowed_secret_refs: vec![],
+        max_memory_bytes: 16_000,
+        allow_topic_extended_cap: true,
+    };
+
+    let audit = Arc::new(MemoryAuditSink::default());
+    let server = McpServer::new(
+        cfg,
+        config_dir,
+        vec![],
+        state_dir,
+        target_dir,
+        vec![],
+        audit,
+    )?;
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let addr = listener.local_addr()?;
+    let srv = Arc::clone(&server);
+    let _srv_thread = thread::spawn(move || {
+        let _ = srv.serve_listener(listener);
+    });
+
+    // Start a stalled S3 sync in the background.
+    let s3_started = Instant::now();
+    let s3_handle = thread::spawn(move || {
+        let body = match serde_json::to_vec(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": { "name": "dots_sync_stores", "arguments": { "store": "stalled-s3", "mode": "pull" } }
+        })) {
+            Ok(b) => b,
+            Err(err) => return Err(err.to_string()),
+        };
+        let req = format!(
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nAuthorization: Bearer {ADMIN_TOKEN}\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        );
+        let mut wire = req.into_bytes();
+        wire.extend_from_slice(&body);
+        send_raw_bytes(addr, &wire).map_err(|e| e.to_string())
+    });
+
+    // Give the S3 request a moment to enter the stalled read.
+    thread::sleep(Duration::from_millis(150));
+
+    // Meanwhile, write to the unrelated local store: must finish fast (< 1s)!
+    let local_started = Instant::now();
+    let body = serde_json::to_vec(&json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": {
+            "name": "dots_add_memory",
+            "arguments": {
+                "layer": "local",
+                "path": "notes.md",
+                "content": "# Unblocked local write\n"
+            }
+        }
+    }))?;
+    let req = format!(
+        "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nAuthorization: Bearer {ADMIN_TOKEN}\r\nContent-Length: {}\r\n\r\n",
+        body.len()
+    );
+    let mut wire = req.into_bytes();
+    wire.extend_from_slice(&body);
+    let local_resp = send_raw_bytes(addr, &wire)?;
+    let local_elapsed = local_started.elapsed();
+
+    assert_eq!(local_resp.status, 200);
+    assert_eq!(local_resp.json()["result"]["isError"], false);
+    assert!(
+        local_elapsed < Duration::from_secs(1),
+        "local write was blocked by stalled S3 store: {local_elapsed:?}"
+    );
+
+    let s3_resp = s3_handle
+        .join()
+        .map_err(|_| "s3 thread panicked".to_owned())??;
+    let s3_elapsed = s3_started.elapsed();
+    assert_eq!(s3_resp.status, 200);
+    assert_eq!(s3_resp.json()["result"]["isError"], true);
+    assert!(
+        s3_elapsed < Duration::from_secs(6),
+        "stalled S3 store did not time out promptly: {s3_elapsed:?}"
+    );
+
+    stop_silent.store(true, Ordering::SeqCst);
+    server.begin_drain();
+    Ok(())
+}
+
+// ============================================================================
+// R2 Medium 4: Joined-token secret:// lint bypasses are all rejected
+// ============================================================================
+#[test]
+fn r2_medium4_joined_secret_ref_tokens_rejected() -> Result<(), Box<dyn std::error::Error>> {
+    let h = spawn_sec_harness(HarnessOpts::default())?;
+    let cases = [
+        "secret://env/X:ghp_1234567890abcdef1234567890abcdef",
+        "secret://env/X&t=ghp_1234567890abcdef1234567890abcdef",
+        "secret://env/ghp_1234567890abcdef1234567890abcdef",
+    ];
+
+    for (idx, payload) in cases.iter().enumerate() {
+        let diags = agent_dots::lint::secrets::scan_text_for_secrets(payload, "test.md");
+        assert!(
+            !diags.is_empty(),
+            "scan_text_for_secrets must flag joined token payload: {payload}"
+        );
+
+        let resp = post_rpc(
+            &h,
+            Some(ADMIN_TOKEN),
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 200 + idx,
+                "method": "tools/call",
+                "params": {
+                    "name": "dots_add_memory",
+                    "arguments": {
+                        "layer": "host",
+                        "path": format!("bypass-{idx}.md"),
+                        "content": format!("token = {payload}\n")
+                    }
+                }
+            }),
+        )?;
+        assert_eq!(resp.status, 200);
+        assert_eq!(
+            resp.json()["result"]["isError"],
+            true,
+            "dots_add_memory must reject joined token payload: {payload}"
+        );
+    }
 
     Ok(())
 }

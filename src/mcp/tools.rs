@@ -1,5 +1,6 @@
 //! MCP tool registry and handlers backed by [`DotsClient`], [`StoreOrchestrator`], and [`LintRunner`].
 
+use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
 
@@ -179,8 +180,11 @@ pub struct ToolContext {
     pub max_memory_bytes: usize,
     /// Whether `topics/*` files may use the 23,500-byte extended ceiling.
     pub allow_topic_extended_cap: bool,
-    /// Server-level mutex serializing all mutating MCP operations.
+    /// Server-level mutex serializing `dots_apply` operations (`state.json` and target writes).
     pub mutation_lock: Mutex<()>,
+    /// Per-store mutexes serializing writes and syncs to each store independently so a slow
+    /// remote store cannot block unrelated stores.
+    pub store_locks: BTreeMap<String, Mutex<()>>,
     pub client: DotsClient,
     pub orchestrator: StoreOrchestrator,
 }
@@ -685,17 +689,24 @@ fn handle_diff(ctx: &ToolContext, params: DiffParams) -> std::result::Result<Val
         .diff(&request, &ctx.target_dir, &ctx.state_dir, &options)
         .map_err(map_error)?;
 
+    // Never return live disk lines over MCP (prevents leaking unmanaged secrets, aliased
+    // targets, symlinked target_dir secrets, or arbitrary files under target_dir).
     for entry in &mut report.entries {
-        let should_redact = secret_paths.contains(&entry.path)
-            || entry.diff.as_deref().is_some_and(|d| {
-                d.contains(SECRET_SCHEME)
-                    || d.contains("<redacted:secret://")
-                    || scan_text_for_secrets(d, &entry.path.display().to_string())
-                        .iter()
-                        .any(|diag| diag.severity == LintSeverity::Error)
-            });
-        if should_redact && entry.diff.is_some() {
-            entry.diff = Some(REDACTED_SECRET_DIFF_SUMMARY.to_owned());
+        if entry.diff.is_some() {
+            let is_secret_target = secret_paths.contains(&entry.path)
+                || entry.diff.as_deref().is_some_and(|d| {
+                    d.contains(SECRET_SCHEME)
+                        || d.contains("<redacted:secret://")
+                        || d.contains(REDACTED_SECRET_DIFF_SUMMARY)
+                });
+            if is_secret_target {
+                entry.diff = Some(REDACTED_SECRET_DIFF_SUMMARY.to_owned());
+            } else {
+                entry.diff = Some(format!(
+                    "[redacted: MCP diff omits live file content; state={:?}]",
+                    entry.state
+                ));
+            }
         }
     }
 
@@ -902,15 +913,11 @@ fn handle_layer_write(
     kind: &str,
     allowed_extensions: &[&str],
 ) -> std::result::Result<Value, ToolError> {
-    let _mutation_guard = ctx
-        .mutation_lock
-        .lock()
-        .map_err(|_| ToolError::Unavailable("server mutation lock poisoned".into()))?;
-
     let rel_path = Path::new(&params.path);
     validate_mcp_layer_write_path(rel_path, allowed_extensions, kind)?;
 
     let store = find_store(ctx, &params.layer)?;
+    let _store_guard = lock_store(ctx, store.id())?;
 
     // Trust-zone guard: never allow external_agent callers to mutate public/repo_tracked stores.
     if principal.trust_zone == McpTrustZone::ExternalAgent
@@ -978,17 +985,21 @@ fn handle_layer_write(
     }))
 }
 
+fn lock_store<'a>(
+    ctx: &'a ToolContext,
+    store_id: &str,
+) -> std::result::Result<std::sync::MutexGuard<'a, ()>, ToolError> {
+    let lock = ctx.store_locks.get(store_id).unwrap_or(&ctx.mutation_lock);
+    lock.lock()
+        .map_err(|_| ToolError::Unavailable("server store lock poisoned".into()))
+}
+
 fn handle_sync_stores(
     ctx: &ToolContext,
     acl: &AclEngine,
     principal: &McpPrincipal,
     params: SyncStoresParams,
 ) -> std::result::Result<Value, ToolError> {
-    let _mutation_guard = ctx
-        .mutation_lock
-        .lock()
-        .map_err(|_| ToolError::Unavailable("server mutation lock poisoned".into()))?;
-
     let message = params
         .message
         .map(|m| m.trim().to_owned())
@@ -1011,6 +1022,7 @@ fn handle_sync_stores(
                 "external_agent callers cannot push to repo_tracked store '{store_id}'"
             )));
         }
+        let _store_guard = lock_store(ctx, store.id())?;
         if wants_pull {
             let path = store.pull().map_err(map_error)?;
             pulled.push(json!({ "store_id": store.id(), "path": path }));
@@ -1052,6 +1064,15 @@ fn handle_sync_stores(
                     )));
                 }
             }
+        }
+
+        // Acquire per-store locks in deterministic sorted key order (no deadlock possible).
+        let mut _guards = Vec::with_capacity(ctx.store_locks.len());
+        for lock in ctx.store_locks.values() {
+            _guards.push(
+                lock.lock()
+                    .map_err(|_| ToolError::Unavailable("server store lock poisoned".into()))?,
+            );
         }
 
         if wants_pull {

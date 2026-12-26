@@ -12,7 +12,7 @@ use crate::{Error, Result};
 
 use super::git::{DEFAULT_GIT_TIMEOUT_SECS, GitAuthor, GitRepoStore, GitStoreConfig};
 use super::local::LocalFsStore;
-use super::s3::{S3Store, S3StoreConfig};
+use super::s3::{DEFAULT_S3_CONNECT_TIMEOUT_SECS, DEFAULT_S3_TIMEOUT_SECS, S3Store, S3StoreConfig};
 use super::{ConfigStore, StoreSyncResult, ensure_writable, validate_store_rel_path};
 
 /// Declarative ordered stack of configuration stores (base stores first, overlays after).
@@ -114,6 +114,10 @@ pub enum StoreEntryConfig {
         read_only: bool,
         #[serde(default = "default_s3_trust_zone")]
         trust_zone: TrustZone,
+        #[serde(default = "default_s3_connect_timeout_secs")]
+        connect_timeout_secs: u64,
+        #[serde(default = "default_s3_timeout_secs")]
+        timeout_secs: u64,
     },
 }
 
@@ -143,6 +147,14 @@ const fn default_true() -> bool {
 
 const fn default_git_timeout_secs() -> u64 {
     DEFAULT_GIT_TIMEOUT_SECS
+}
+
+const fn default_s3_connect_timeout_secs() -> u64 {
+    DEFAULT_S3_CONNECT_TIMEOUT_SECS
+}
+
+const fn default_s3_timeout_secs() -> u64 {
+    DEFAULT_S3_TIMEOUT_SECS
 }
 
 impl StoreEntryConfig {
@@ -188,6 +200,8 @@ impl StoreEntryConfig {
                 cache_dir,
                 read_only,
                 trust_zone,
+                connect_timeout_secs,
+                timeout_secs,
             } => Box::new(S3Store::new(S3StoreConfig {
                 id,
                 endpoint,
@@ -199,6 +213,8 @@ impl StoreEntryConfig {
                 cache_dir,
                 read_only,
                 trust_zone,
+                connect_timeout_secs,
+                timeout_secs,
             })),
         }
     }

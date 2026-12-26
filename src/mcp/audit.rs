@@ -17,6 +17,9 @@ use crate::store::sanitize_url_userinfo;
 /// Maximum length in Unicode scalar values for caller-influenced audit fields.
 pub const MAX_AUDIT_FIELD_LEN: usize = 256;
 
+/// Maximum number of raw input bytes inspected before sanitization (prevents CPU DoS on huge inputs).
+const MAX_AUDIT_INPUT_BYTES: usize = 4096;
+
 /// Known secret token prefixes scrubbed from audit fields.
 const AUDIT_SECRET_PREFIXES: &[&str] = &[
     "ghp_",
@@ -31,13 +34,22 @@ const AUDIT_SECRET_PREFIXES: &[&str] = &[
 
 /// Sanitize and bound a string before writing it into an [`McpAuditRecord`].
 ///
-/// Strips control characters, removes URL userinfo, redacts `Bearer <token>` values,
-/// scrubs known secret token prefixes and 64-character hex digests, and truncates to
-/// [`MAX_AUDIT_FIELD_LEN`].
+/// Caps raw input length first (preventing CPU DoS on large fields), strips control characters,
+/// removes URL userinfo, redacts `Bearer <token>` values, scrubs known secret token prefixes and
+/// 64-character hex digests, and truncates to [`MAX_AUDIT_FIELD_LEN`].
 #[must_use]
 pub fn sanitize_audit_field(raw: &str) -> String {
+    let bounded = if raw.len() > MAX_AUDIT_INPUT_BYTES {
+        let mut end = MAX_AUDIT_INPUT_BYTES;
+        while end > 0 && !raw.is_char_boundary(end) {
+            end -= 1;
+        }
+        &raw[..end]
+    } else {
+        raw
+    };
     // Replace ASCII control characters (including CR/LF/NUL) with spaces.
-    let cleaned: String = raw
+    let cleaned: String = bounded
         .chars()
         .map(|c| if c.is_control() { ' ' } else { c })
         .collect();

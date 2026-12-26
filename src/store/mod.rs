@@ -21,7 +21,7 @@ pub use git::{
 };
 pub use local::LocalFsStore;
 pub use orchestrator::{StoreEntryConfig, StoreOrchestrator, StoreStackConfig};
-pub use s3::{S3Store, S3StoreConfig};
+pub use s3::{DEFAULT_S3_CONNECT_TIMEOUT_SECS, DEFAULT_S3_TIMEOUT_SECS, S3Store, S3StoreConfig};
 
 /// Backend kind implemented by a [`ConfigStore`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

@@ -445,6 +445,12 @@ impl McpServer {
         let mut private_url_patterns = config.private_url_patterns;
         private_url_patterns.extend(extra_private_url_patterns);
 
+        let store_locks: BTreeMap<String, Mutex<()>> = orchestrator
+            .stores()
+            .iter()
+            .map(|s| (s.id().to_owned(), Mutex::new(())))
+            .collect();
+
         let tools = ToolContext {
             config_dir: config.config_dir.unwrap_or(default_config_dir),
             overlay_dirs: if config.overlay_dirs.is_empty() {
@@ -459,6 +465,7 @@ impl McpServer {
             max_memory_bytes: config.max_memory_bytes,
             allow_topic_extended_cap: config.allow_topic_extended_cap,
             mutation_lock: Mutex::new(()),
+            store_locks,
             client: DotsClient::new(),
             orchestrator,
         };
@@ -759,18 +766,17 @@ impl McpServer {
             }
         }
 
-        // 6. Failed-auth throttling check (per peer IP + global) before authentication.
-        let peer_key = peer_ip.unwrap_or("unknown");
-        if let Err(err) = self
-            .auth_failure_limiter
-            .is_limited(peer_key)
-            .and_then(|()| self.global_auth_failure_limiter.is_limited("global"))
-        {
-            return rate_limit_outcome(None, err, "auth_rate_limited");
-        }
-
-        // 7. Bearer authentication (never trust caller identity headers).
+        // 6. Bearer authentication (never trust caller identity headers).
+        // Authenticate FIRST so unauthenticated failed-auth bursts can never lock out valid tokens.
         let Some(principal) = self.tokens.authenticate(req.header("authorization")) else {
+            let peer_key = peer_ip.unwrap_or("unknown");
+            let limited = self
+                .auth_failure_limiter
+                .is_limited(peer_key)
+                .and_then(|()| self.global_auth_failure_limiter.is_limited("global"));
+            if let Err(err) = limited {
+                return rate_limit_outcome(None, err, "auth_rate_limited");
+            }
             if let Err(RateLimitError::Poisoned) = self
                 .auth_failure_limiter
                 .record(peer_key)

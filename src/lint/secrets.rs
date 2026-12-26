@@ -99,6 +99,11 @@ pub fn scan_text_for_secrets(value: &str, target: &str) -> Vec<LintDiagnostic> {
 
 /// Replace only valid `secret://<backend>/<key>` tokens with a single space while preserving
 /// all surrounding lines and text so embedded literal secrets or private URLs are still scanned.
+///
+/// Key characters are strictly restricted to `[A-Za-z0-9_./-]` so joined tokens such as
+/// `secret://env/X:ghp_...` or `secret://env/X&t=ghp_...` cannot hide a literal secret behind a
+/// reference. Any reference whose key itself contains a known secret token prefix (for example
+/// `secret://env/ghp_...`) is left unmasked so the secret scanner rejects it.
 fn mask_secret_refs(value: &str) -> String {
     if !value.contains(SECRET_SCHEME) {
         return value.to_owned();
@@ -111,14 +116,18 @@ fn mask_secret_refs(value: &str) -> String {
         let start = cursor + rel_start;
         out.push_str(&value[cursor..start]);
 
-        let tail = &value[start..];
-        let end = tail
-            .find(|c: char| {
-                c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';' | ')' | ']' | '}')
-            })
-            .unwrap_or(tail.len());
-        let token = &tail[..end];
-        if SecretRef::parse(token).is_ok() {
+        let after_scheme = &value[start + SECRET_SCHEME.len()..];
+        let body_len = after_scheme
+            .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '/')))
+            .unwrap_or(after_scheme.len());
+        let end = SECRET_SCHEME.len() + body_len;
+        let token = &value[start..start + end];
+        let should_mask = SecretRef::parse(token).is_ok_and(|parsed| {
+            !KNOWN_SECRET_PREFIXES
+                .iter()
+                .any(|(prefix, _)| contains_token_with_prefix(&parsed.key, prefix))
+        });
+        if should_mask {
             out.push(' ');
         } else {
             out.push_str(token);

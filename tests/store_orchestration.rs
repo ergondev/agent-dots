@@ -350,6 +350,8 @@ fn s3_store_round_trip_with_mock_server_and_sigv4() -> TestResult {
         cache_dir: cache_dir.clone(),
         read_only: false,
         trust_zone: TrustZone::PodWritable,
+        connect_timeout_secs: 5,
+        timeout_secs: 15,
     });
 
     let pulled = store.pull()?;

@@ -75,34 +75,31 @@ const fn default_git_timeout_secs() -> u64 {
 }
 
 /// Strip `user:pass@` or `token@` userinfo from `http://`, `https://`, `ssh://`, and `git://` URLs
-/// embedded anywhere inside `input`.
+/// embedded anywhere inside `input` in strictly linear O(N) time.
 #[must_use]
 pub fn sanitize_url_userinfo(input: &str) -> String {
-    const SCHEMES: &[&str] = &["https://", "http://", "ssh://", "git://"];
+    const SCHEME_NAMES: &[&[u8]] = &[b"https", b"http", b"ssh", b"git"];
 
+    let bytes = input.as_bytes();
     let mut out = String::with_capacity(input.len());
     let mut cursor = 0usize;
+    let mut scan = 0usize;
 
-    while cursor < input.len() {
-        let rest = &input[cursor..];
-        let mut next_match: Option<(usize, usize)> = None;
-        for scheme in SCHEMES {
-            if let Some(pos) = find_ascii_case_insensitive(rest, scheme) {
-                match next_match {
-                    None => next_match = Some((pos, scheme.len())),
-                    Some((best_pos, _)) if pos < best_pos => next_match = Some((pos, scheme.len())),
-                    _ => {}
-                }
-            }
-        }
-
-        let Some((rel_pos, scheme_len)) = next_match else {
-            out.push_str(rest);
+    while scan + 3 <= bytes.len() {
+        let Some(rel_sep) = input[scan..].find("://") else {
             break;
         };
+        let sep_pos = scan + rel_sep;
+        let matched_scheme = SCHEME_NAMES.iter().any(|scheme| {
+            sep_pos >= scheme.len()
+                && bytes[sep_pos - scheme.len()..sep_pos].eq_ignore_ascii_case(scheme)
+        });
+        let auth_start = sep_pos + 3;
+        if !matched_scheme {
+            scan = auth_start;
+            continue;
+        }
 
-        let scheme_start = cursor + rel_pos;
-        let auth_start = scheme_start + scheme_len;
         out.push_str(&input[cursor..auth_start]);
 
         let after_scheme = &input[auth_start..];
@@ -120,23 +117,11 @@ pub fn sanitize_url_userinfo(input: &str) -> String {
         }
 
         cursor = auth_start + auth_end_rel;
+        scan = cursor;
     }
 
+    out.push_str(&input[cursor..]);
     out
-}
-
-fn find_ascii_case_insensitive(haystack: &str, needle: &str) -> Option<usize> {
-    let h = haystack.as_bytes();
-    let n = needle.as_bytes();
-    if n.is_empty() || n.len() > h.len() {
-        return None;
-    }
-    for i in 0..=(h.len() - n.len()) {
-        if h[i..i + n.len()].eq_ignore_ascii_case(n) {
-            return Some(i);
-        }
-    }
-    None
 }
 
 /// [`ConfigStore`] backed by a Git remote repository and local clone cache.
@@ -183,7 +168,7 @@ impl GitRepoStore {
             "-c",
             "protocol.ext.allow=never",
             "-c",
-            "core.sshCommand=false",
+            "core.sshCommand=ssh -oBatchMode=yes",
             "-c",
             "core.editor=false",
             "-c",
