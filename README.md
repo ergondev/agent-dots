@@ -18,21 +18,34 @@ user + role + host/env overlays (TOML / YAML / JSON)
   Lint gate + secret boundary checks
         |
         v
-  Harness adapters (Claude Code, Codex, Gemini)
+  Harness adapters (10 AI harnesses + generic dotfiles + plugin/skill trees)
 ```
 
 - **Object-oriented inheritance**: Compose configurations from a shared `base`, user nodes, agent roles, and conditional overlays selected by `os`, `env`, `profile`, `host`, `role`, `harness`, `model`, or custom `tag`.
 - **Multi-format frontends**: Mix `.toml`, `.yaml`/`.yml`, and `.json` manifests freely in the same hierarchy. All three decode into the same canonical IR.
 - **Deterministic provenance**: Every resolved field and list item tracks the node and priority that set it.
-- **Safe sync lifecycle**: Atomic staging, four-state drift detection, and XDG generation snapshots for clean rollbacks. No `.bak` clutter next to live configs.
+- **Safe sync lifecycle**: Atomic staging, four-state drift detection, bidirectional 3-way `harvest`, and XDG generation snapshots for clean rollbacks. No `.bak` clutter next to live configs.
+- **Pluggable store backends**: Layer manifests across `LocalFsStore`, `GitRepoStore`, and SigV4 `S3Store` via `StoreOrchestrator` with per-store trust zones and read-only enforcement.
+- **Stateless HTTP MCP server**: Serve `POST /mcp` (MCP `2025-06-18`) with bearer token authentication, 7-layer default-deny ACLs, per-token rate limiting, structured audit logs, and graceful drain.
+- **Schema, gRPC, and Rust facade**: Ships a canonical `agent-dots-v1` JSON Schema (`schemas/agent-dots-v1.schema.json`), gRPC protobuf contract (`proto/agent_dots/v1/agent_dots.proto`), credential-free `export`, `--json` CLI output, and `DotsClient` Rust library API.
 
-## Supported Milestone 1 Adapters
+## Supported Adapters
 
-| Harness | Target Outputs |
+`agent-dots` projects canonical IR into ten AI coding harnesses plus generic dotfiles and recursive `plugin_bundles` / `skills` directories:
+
+| Harness | Primary Target Outputs |
 | --- | --- |
 | Claude Code | `CLAUDE.md`, `.claude/settings.json` |
 | Codex | `AGENTS.md`, `.codex/config.toml` |
 | Gemini | `GEMINI.md`, `.gemini/settings.json` |
+| OpenCode | `AGENTS.md`, `opencode.json` |
+| Cursor | `.cursor/rules/*.mdc`, `.cursor/mcp.json` |
+| Windsurf | `.windsurfrules`, `.windsurf/mcp_config.json` |
+| Cline / Roo | `.clinerules`, `.roo/rules/` |
+| Aider | `.aider.conf.yml`, `CONVENTIONS.md` |
+| Continue | `.continue/config.yaml` |
+| GitHub Copilot | `.github/copilot-instructions.md` |
+| Generic dotfiles | Arbitrary target paths (`dotfiles`), recursive `skills` and `plugin_bundles` |
 
 ## Install and Build
 
@@ -157,6 +170,23 @@ Restore the latest generation (or pass a specific generation ID):
 
 ```bash
 agent-dots rollback --state-dir ./state --target-dir "$HOME"
+```
+
+### 7. Credential-free export and stateless MCP server
+
+Export a resolved, credential-free bundle (with `--json` for machine-readable output):
+
+```bash
+agent-dots export \
+  --config-dir ./my-dots \
+  --node role/developer \
+  --output ./bundle
+```
+
+Run the stateless Streamable HTTP MCP server (`POST /mcp`, protocol `2025-06-18`) with bearer auth and 7-layer default-deny ACLs:
+
+```bash
+agent-dots mcp serve --config ./mcp-server.toml
 ```
 
 ## CLI Exit Codes
