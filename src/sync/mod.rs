@@ -27,7 +27,7 @@ use crate::secrets::trust::{
 use crate::secrets::{ResolverRegistry, resolve_for_apply};
 use crate::{Error, Result, sha256_hex};
 
-pub use diff::render_unified_diff;
+pub use diff::{REDACTED_SECRET_DIFF_SUMMARY, render_unified_diff};
 pub use export::{
     ExportOptions, ExportReport, ExportedFileEntry, compute_manifest_sha256, run_export,
 };
@@ -187,9 +187,9 @@ pub fn run_diff_with_patterns(
         let live = read_live_file(&file.path)?;
         let live_bytes = live.as_ref().map(|(b, _)| b.as_slice());
         let live_hash = live.as_ref().map(|(_, h)| h.as_str());
-        let last_hash = state
-            .get(&file.path)
-            .map(|entry| entry.last_applied_sha256.as_str());
+        let last_entry = state.get(&file.path);
+        let last_hash = last_entry.map(|entry| entry.last_applied_sha256.as_str());
+        let state_has_secrets = last_entry.is_some_and(|entry| entry.contains_secrets);
 
         let file_state = classify_four_state(&target_hash, live_hash, last_hash);
         if file_state.has_pending_change() {
@@ -201,6 +201,12 @@ pub fn run_diff_with_patterns(
 
         let diff_text = if file_state == FileSyncState::Clean {
             None
+        } else if state_has_secrets && live_bytes.is_some() {
+            Some(format!(
+                "--- a/{}\n+++ b/{}\n{REDACTED_SECRET_DIFF_SUMMARY}\n",
+                file.path.display(),
+                file.path.display()
+            ))
         } else {
             render_unified_diff(&file.path, live_bytes, &file.content)?
         };

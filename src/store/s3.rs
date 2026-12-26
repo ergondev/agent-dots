@@ -6,7 +6,7 @@ use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
@@ -25,8 +25,15 @@ use super::{
 
 type HmacSha256 = Hmac<Sha256>;
 
+/// Default connect timeout in seconds for S3 HTTP requests.
+pub const DEFAULT_S3_CONNECT_TIMEOUT_SECS: u64 = 5;
+
+/// Default read/write/overall timeout in seconds for S3 HTTP requests.
+pub const DEFAULT_S3_TIMEOUT_SECS: u64 = 15;
+
 /// Configuration for [`S3Store`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct S3StoreConfig {
     /// Unique store identifier.
     pub id: String,
@@ -54,6 +61,12 @@ pub struct S3StoreConfig {
     /// Trust zone assigned to manifests in this store.
     #[serde(default = "default_trust_zone")]
     pub trust_zone: TrustZone,
+    /// Connect timeout in seconds for S3 HTTP operations (default 5s).
+    #[serde(default = "default_s3_connect_timeout_secs")]
+    pub connect_timeout_secs: u64,
+    /// Read/write/overall timeout in seconds for S3 HTTP operations (default 15s).
+    #[serde(default = "default_s3_timeout_secs")]
+    pub timeout_secs: u64,
 }
 
 fn default_region() -> String {
@@ -62,6 +75,14 @@ fn default_region() -> String {
 
 const fn default_trust_zone() -> TrustZone {
     TrustZone::PodWritable
+}
+
+const fn default_s3_connect_timeout_secs() -> u64 {
+    DEFAULT_S3_CONNECT_TIMEOUT_SECS
+}
+
+const fn default_s3_timeout_secs() -> u64 {
+    DEFAULT_S3_TIMEOUT_SECS
 }
 
 /// [`ConfigStore`] backed by an S3-compatible HTTP object store.
@@ -76,10 +97,18 @@ impl S3Store {
     /// Create a new [`S3Store`] from `config`.
     #[must_use]
     pub fn new(config: S3StoreConfig) -> Self {
+        let connect_timeout = Duration::from_secs(config.connect_timeout_secs.max(1));
+        let op_timeout = Duration::from_secs(config.timeout_secs.max(1));
+        let agent = ureq::AgentBuilder::new()
+            .timeout_connect(connect_timeout)
+            .timeout_read(op_timeout)
+            .timeout_write(op_timeout)
+            .timeout(op_timeout)
+            .build();
         Self {
             config,
             dirty: Mutex::new(BTreeSet::new()),
-            agent: ureq::AgentBuilder::new().build(),
+            agent,
         }
     }
 
