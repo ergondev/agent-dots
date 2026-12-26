@@ -224,7 +224,14 @@ content = "Follow repository rules."
         allowed_hosts: vec![host_header.clone()],
         allowed_origins: vec!["https://allowed.example".to_owned()],
         max_body_bytes,
+        max_concurrent_connections: 128,
+        request_timeout_secs: 15,
+        drain_timeout_secs: 15,
         rate_limit,
+        auth_failure_rate_limit: McpRateLimitConfig {
+            max_requests: 50,
+            window_secs: 60,
+        },
         tokens,
         acl_rules,
         stores,
@@ -233,6 +240,9 @@ content = "Follow repository rules."
         state_dir: Some(state_dir),
         target_dir: Some(target_dir),
         private_url_patterns: vec!["internal.example.local".to_owned()],
+        allowed_secret_refs: Vec::new(),
+        max_memory_bytes: 16_000,
+        allow_topic_extended_cap: false,
     };
 
     let audit = MemoryAuditSink::new();
@@ -720,6 +730,7 @@ fn rate_limit_and_draining_responses() -> Result<(), Box<dyn std::error::Error>>
         agent_dots::mcp::HttpRequest {
             method: "POST".to_owned(),
             path: "/mcp".to_owned(),
+            authority: None,
             headers,
             body: serde_json::to_vec(&ping)?,
         }

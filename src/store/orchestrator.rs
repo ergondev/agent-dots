@@ -10,13 +10,14 @@ use crate::lint::LintSeverity;
 use crate::lint::secrets::scan_text_for_secrets;
 use crate::{Error, Result};
 
-use super::git::{GitAuthor, GitRepoStore, GitStoreConfig};
+use super::git::{DEFAULT_GIT_TIMEOUT_SECS, GitAuthor, GitRepoStore, GitStoreConfig};
 use super::local::LocalFsStore;
 use super::s3::{S3Store, S3StoreConfig};
 use super::{ConfigStore, StoreSyncResult, ensure_writable, validate_store_rel_path};
 
 /// Declarative ordered stack of configuration stores (base stores first, overlays after).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct StoreStackConfig {
     /// Ordered store definitions.
     #[serde(default)]
@@ -66,7 +67,7 @@ impl StoreStackConfig {
 
 /// Tagged configuration entry for a single [`ConfigStore`] backend.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum StoreEntryConfig {
     /// Local filesystem store.
     LocalFs {
@@ -92,6 +93,8 @@ pub enum StoreEntryConfig {
         shallow: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         author: Option<GitAuthor>,
+        #[serde(default = "default_git_timeout_secs")]
+        timeout_secs: u64,
     },
     /// S3-compatible object store.
     S3 {
@@ -138,6 +141,10 @@ const fn default_true() -> bool {
     true
 }
 
+const fn default_git_timeout_secs() -> u64 {
+    DEFAULT_GIT_TIMEOUT_SECS
+}
+
 impl StoreEntryConfig {
     /// Instantiate the configured [`ConfigStore`] backend.
     #[must_use]
@@ -158,6 +165,7 @@ impl StoreEntryConfig {
                 trust_zone,
                 shallow,
                 author,
+                timeout_secs,
             } => Box::new(GitRepoStore::new(GitStoreConfig {
                 id,
                 remote,
@@ -167,6 +175,7 @@ impl StoreEntryConfig {
                 trust_zone,
                 shallow,
                 author,
+                timeout_secs,
             })),
             Self::S3 {
                 id,

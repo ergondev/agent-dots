@@ -50,39 +50,46 @@ pub struct McpPrincipal {
 }
 
 impl McpPrincipal {
-    /// Validate that all required identity fields are non-empty.
+    /// Validate that all required identity fields are non-empty, have no surrounding
+    /// whitespace, and do not use reserved values.
     pub fn validate(&self) -> Result<()> {
         if self.token_id.trim().is_empty() {
             return Err(Error::Mcp("principal token_id must not be empty".into()));
         }
-        if self.org.trim().is_empty() {
+        if self.token_id.trim() != self.token_id {
             return Err(Error::Mcp(format!(
-                "principal '{}' org must not be empty",
+                "principal token_id '{}' must not have surrounding whitespace",
                 self.token_id
             )));
         }
-        if self.workspace.trim().is_empty() {
-            return Err(Error::Mcp(format!(
-                "principal '{}' workspace must not be empty",
-                self.token_id
-            )));
-        }
-        if self.agent.trim().is_empty() {
-            return Err(Error::Mcp(format!(
-                "principal '{}' agent must not be empty",
-                self.token_id
-            )));
-        }
-        if let Some(pod) = &self.pod
-            && pod.trim().is_empty()
-        {
-            return Err(Error::Mcp(format!(
-                "principal '{}' pod must not be empty when set",
-                self.token_id
-            )));
+        validate_principal_field(&self.token_id, "org", &self.org)?;
+        validate_principal_field(&self.token_id, "workspace", &self.workspace)?;
+        validate_principal_field(&self.token_id, "agent", &self.agent)?;
+        if let Some(pod) = &self.pod {
+            validate_principal_field(&self.token_id, "pod", pod)?;
+            if pod.eq_ignore_ascii_case("none") {
+                return Err(Error::Mcp(format!(
+                    "principal '{}' pod must not use reserved value 'none'",
+                    self.token_id
+                )));
+            }
         }
         Ok(())
     }
+}
+
+fn validate_principal_field(token_id: &str, field: &str, value: &str) -> Result<()> {
+    if value.trim().is_empty() {
+        return Err(Error::Mcp(format!(
+            "principal '{token_id}' {field} must not be empty"
+        )));
+    }
+    if value.trim() != value {
+        return Err(Error::Mcp(format!(
+            "principal '{token_id}' {field} must not have surrounding whitespace"
+        )));
+    }
+    Ok(())
 }
 
 /// Server-side token record storing only the lowercase SHA-256 hex digest.
@@ -145,7 +152,15 @@ impl TokenStore {
     /// Build a validated [`TokenStore`] from token records.
     pub fn new(records: Vec<McpTokenRecord>) -> Result<Self> {
         let mut seen_ids = std::collections::BTreeSet::new();
+        let mut seen_digests = std::collections::BTreeSet::new();
         for record in &records {
+            let lowered_digest = record.token_sha256_hex.to_ascii_lowercase();
+            if !lowered_digest.is_empty() && !seen_digests.insert(lowered_digest) {
+                return Err(Error::Mcp(format!(
+                    "duplicate token_sha256_hex digest for token_id '{}'",
+                    record.principal.token_id
+                )));
+            }
             record.validate()?;
             if !seen_ids.insert(record.principal.token_id.as_str()) {
                 return Err(Error::Mcp(format!(

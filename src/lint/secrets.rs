@@ -2,6 +2,7 @@
 
 use crate::frontend::{EnvValue, ScalarValue, TrustZone};
 use crate::ir::ResolvedConfig;
+use crate::secrets::{SECRET_SCHEME, SecretRef};
 
 use super::{LintDiagnostic, LintSeverity};
 
@@ -96,6 +97,39 @@ pub fn scan_text_for_secrets(value: &str, target: &str) -> Vec<LintDiagnostic> {
     diagnostics
 }
 
+/// Replace only valid `secret://<backend>/<key>` tokens with a single space while preserving
+/// all surrounding lines and text so embedded literal secrets or private URLs are still scanned.
+fn mask_secret_refs(value: &str) -> String {
+    if !value.contains(SECRET_SCHEME) {
+        return value.to_owned();
+    }
+
+    let mut out = String::with_capacity(value.len());
+    let mut cursor = 0usize;
+
+    while let Some(rel_start) = value[cursor..].find(SECRET_SCHEME) {
+        let start = cursor + rel_start;
+        out.push_str(&value[cursor..start]);
+
+        let tail = &value[start..];
+        let end = tail
+            .find(|c: char| {
+                c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';' | ')' | ']' | '}')
+            })
+            .unwrap_or(tail.len());
+        let token = &tail[..end];
+        if SecretRef::parse(token).is_ok() {
+            out.push(' ');
+        } else {
+            out.push_str(token);
+        }
+        cursor = start + end;
+    }
+
+    out.push_str(&value[cursor..]);
+    out
+}
+
 fn scan_string(
     value: &str,
     target: &str,
@@ -103,10 +137,9 @@ fn scan_string(
     disallowed_private_urls: &[String],
     diagnostics: &mut Vec<LintDiagnostic>,
 ) {
-    // Opaque secret references are always allowed.
-    if value.trim().starts_with("secret://") {
-        return;
-    }
+    // Mask only valid opaque secret:// tokens; continue scanning the rest of the text.
+    let masked = mask_secret_refs(value);
+    let value = masked.as_str();
 
     if value.contains("-----BEGIN ") && value.contains("PRIVATE KEY-----") {
         diagnostics.push(LintDiagnostic::new(

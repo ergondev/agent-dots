@@ -8,6 +8,23 @@ use serde::{Deserialize, Serialize};
 use crate::mcp::auth::McpPrincipal;
 use crate::{Error, Result};
 
+/// Known trust zone names accepted in ACL rules.
+pub const KNOWN_TRUST_ZONES: &[&str] = &["in_cluster_pod", "internal_service", "external_agent"];
+
+/// Known MCP tool names accepted in ACL rules.
+pub const KNOWN_TOOLS: &[&str] = &[
+    "dots_list_layers",
+    "dots_explain",
+    "dots_diff",
+    "dots_apply",
+    "dots_add_memory",
+    "dots_update_rule",
+    "dots_sync_stores",
+];
+
+/// Known ACL target namespace prefixes.
+pub const KNOWN_TARGET_PREFIXES: &[&str] = &["repo:", "layer:", "node:", "store:"];
+
 /// Effect of an [`McpAclRule`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -35,10 +52,17 @@ pub struct McpAclRule {
 }
 
 impl McpAclRule {
-    /// Validate that the rule ID and all 7 matcher lists are non-empty.
+    /// Validate that the rule ID and all 7 matcher lists are non-empty, use valid patterns,
+    /// and reference known trust zones, tools, and target prefixes.
     pub fn validate(&self) -> Result<()> {
         if self.id.trim().is_empty() {
             return Err(Error::Mcp("ACL rule id must not be empty".into()));
+        }
+        if self.id.trim() != self.id {
+            return Err(Error::Mcp(format!(
+                "ACL rule id '{}' must not have surrounding whitespace",
+                self.id
+            )));
         }
         validate_matcher_list(&self.id, "trust_zones", &self.trust_zones)?;
         validate_matcher_list(&self.id, "orgs", &self.orgs)?;
@@ -47,6 +71,40 @@ impl McpAclRule {
         validate_matcher_list(&self.id, "agents", &self.agents)?;
         validate_matcher_list(&self.id, "tools", &self.tools)?;
         validate_matcher_list(&self.id, "targets", &self.targets)?;
+
+        for tz in &self.trust_zones {
+            if tz != "*" && !KNOWN_TRUST_ZONES.iter().any(|k| pattern_matches(tz, k)) {
+                return Err(Error::Mcp(format!(
+                    "ACL rule '{}' references unknown trust_zone pattern '{tz}'",
+                    self.id
+                )));
+            }
+        }
+        for tool in &self.tools {
+            if tool != "*" && !KNOWN_TOOLS.iter().any(|k| pattern_matches(tool, k)) {
+                return Err(Error::Mcp(format!(
+                    "ACL rule '{}' references unknown tool pattern '{tool}'",
+                    self.id
+                )));
+            }
+        }
+        for target in &self.targets {
+            if target != "*" {
+                let matched_prefix = KNOWN_TARGET_PREFIXES
+                    .iter()
+                    .find_map(|prefix| target.strip_prefix(prefix));
+                match matched_prefix {
+                    Some(suffix) if !suffix.is_empty() => {}
+                    _ => {
+                        return Err(Error::Mcp(format!(
+                            "ACL rule '{}' references invalid target pattern '{target}' \
+                             (expected '*', or one of repo:/layer:/node:/store: with non-empty suffix)",
+                            self.id
+                        )));
+                    }
+                }
+            }
+        }
         Ok(())
     }
 
@@ -64,6 +122,29 @@ impl McpAclRule {
     }
 }
 
+/// Validate a single wildcard matcher pattern.
+///
+/// Only exact strings (no `*`), `"*"`, or trailing-prefix wildcards (`"prefix*"`) without
+/// surrounding whitespace are permitted.
+pub fn validate_pattern(pattern: &str) -> Result<()> {
+    if pattern.trim().is_empty() {
+        return Err(Error::Mcp("ACL matcher pattern must not be empty".into()));
+    }
+    if pattern.trim() != pattern {
+        return Err(Error::Mcp(format!(
+            "ACL matcher pattern '{pattern}' must not have surrounding whitespace"
+        )));
+    }
+    let star_count = pattern.bytes().filter(|&b| b == b'*').count();
+    if star_count > 1 || (star_count == 1 && !pattern.ends_with('*')) {
+        return Err(Error::Mcp(format!(
+            "ACL matcher pattern '{pattern}' uses unsupported wildcard syntax \
+             (only '*', exact match, or single trailing 'prefix*' is allowed)"
+        )));
+    }
+    Ok(())
+}
+
 fn validate_matcher_list(rule_id: &str, field: &str, patterns: &[String]) -> Result<()> {
     if patterns.is_empty() {
         return Err(Error::Mcp(format!(
@@ -71,11 +152,8 @@ fn validate_matcher_list(rule_id: &str, field: &str, patterns: &[String]) -> Res
         )));
     }
     for pattern in patterns {
-        if pattern.trim().is_empty() {
-            return Err(Error::Mcp(format!(
-                "ACL rule '{rule_id}' field '{field}' must not contain empty patterns"
-            )));
-        }
+        validate_pattern(pattern)
+            .map_err(|err| Error::Mcp(format!("ACL rule '{rule_id}' field '{field}': {err}")))?;
     }
     Ok(())
 }
@@ -185,7 +263,8 @@ impl AclEngine {
     /// Return `true` if `tool` should be visible to `principal` in `tools/list`.
     ///
     /// A tool is visible only when at least one `allow` rule matches layers 1..6 and
-    /// no blanket `deny` rule (with `"*"` in `targets`) matches layers 1..6.
+    /// no blanket `deny` rule (matching `"*"` or the tool's entire target namespace) matches
+    /// layers 1..6.
     #[must_use]
     pub fn is_tool_visible(&self, principal: &McpPrincipal, tool: &str) -> bool {
         let mut has_allow = false;
@@ -196,7 +275,7 @@ impl AclEngine {
             }
             match rule.effect {
                 McpAclEffect::Deny => {
-                    if rule.targets.iter().any(|t| t == "*") {
+                    if is_blanket_deny_for_tool(&rule.targets, tool) {
                         return false;
                     }
                 }
@@ -207,6 +286,21 @@ impl AclEngine {
         }
 
         has_allow
+    }
+}
+
+fn is_blanket_deny_for_tool(targets: &[String], tool: &str) -> bool {
+    if targets.iter().any(|t| t == "*") {
+        return true;
+    }
+    match tool {
+        "dots_explain" | "dots_diff" | "dots_apply" => targets.iter().any(|t| t == "node:*"),
+        "dots_add_memory" | "dots_update_rule" => targets.iter().any(|t| t == "layer:*"),
+        "dots_sync_stores" => targets.iter().any(|t| t == "store:*"),
+        "dots_list_layers" => {
+            targets.iter().any(|t| t == "layer:*") && targets.iter().any(|t| t == "repo:*")
+        }
+        _ => false,
     }
 }
 

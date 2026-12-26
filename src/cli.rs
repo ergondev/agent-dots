@@ -961,6 +961,10 @@ pub fn execute<W: Write>(cli: Cli, out: &mut W) -> Result<()> {
                 target_dir,
                 cli.global.private_url_patterns,
             )?;
+            let signal_server = std::sync::Arc::clone(&server);
+            let _ = ctrlc::set_handler(move || {
+                signal_server.begin_drain();
+            });
             if cli.global.json {
                 let payload = serde_json::json!({
                     "event": "mcp_server_starting",

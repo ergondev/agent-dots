@@ -146,6 +146,7 @@ fn git_repo_store_round_trip_with_local_bare_repo() -> TestResult {
             name: "Agent Dots Test".to_owned(),
             email: "agent-dots@example.com".to_owned(),
         }),
+        timeout_secs: 60,
     });
 
     let orchestrator = StoreOrchestrator::new(vec![Box::new(store_a)]);
@@ -180,6 +181,7 @@ fn git_repo_store_round_trip_with_local_bare_repo() -> TestResult {
         trust_zone: TrustZone::RepoTracked,
         shallow: false,
         author: None,
+        timeout_secs: 60,
     });
     let dir_b = store_b.pull()?;
     assert_eq!(fs::read_to_string(dir_b.join("pushed.toml"))?, new_manifest);

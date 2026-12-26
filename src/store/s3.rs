@@ -27,6 +27,7 @@ type HmacSha256 = Hmac<Sha256>;
 
 /// Configuration for [`S3Store`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct S3StoreConfig {
     /// Unique store identifier.
     pub id: String,

@@ -1,6 +1,7 @@
 //! Secret-safe structured JSON audit logging for the MCP server.
 //!
-//! Audit records never contain raw bearer tokens or token SHA-256 digests.
+//! Audit records never contain raw bearer tokens, token SHA-256 digests, URL credentials,
+//! or unbounded caller-supplied strings.
 
 use std::fs::OpenOptions;
 use std::io::Write;
@@ -11,6 +12,143 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use crate::mcp::auth::{McpPrincipal, McpTrustZone};
+use crate::store::sanitize_url_userinfo;
+
+/// Maximum length in Unicode scalar values for caller-influenced audit fields.
+pub const MAX_AUDIT_FIELD_LEN: usize = 256;
+
+/// Known secret token prefixes scrubbed from audit fields.
+const AUDIT_SECRET_PREFIXES: &[&str] = &[
+    "ghp_",
+    "gho_",
+    "ghs_",
+    "github_pat_",
+    "sk-",
+    "AKIA",
+    "xoxb-",
+    "xoxp-",
+];
+
+/// Sanitize and bound a string before writing it into an [`McpAuditRecord`].
+///
+/// Strips control characters, removes URL userinfo, redacts `Bearer <token>` values,
+/// scrubs known secret token prefixes and 64-character hex digests, and truncates to
+/// [`MAX_AUDIT_FIELD_LEN`].
+#[must_use]
+pub fn sanitize_audit_field(raw: &str) -> String {
+    // Replace ASCII control characters (including CR/LF/NUL) with spaces.
+    let cleaned: String = raw
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let without_userinfo = sanitize_url_userinfo(&cleaned);
+    let without_bearer = redact_bearer_substrings(&without_userinfo);
+    let without_tokens = redact_known_secret_substrings(&without_bearer);
+    let without_digests = redact_hex_digests(&without_tokens);
+    truncate_chars(&without_digests, MAX_AUDIT_FIELD_LEN)
+}
+
+fn redact_bearer_substrings(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut cursor = 0usize;
+    let bytes = input.as_bytes();
+    while cursor < input.len() {
+        if bytes[cursor..].len() >= 7
+            && bytes[cursor..cursor + 6].eq_ignore_ascii_case(b"bearer")
+            && bytes[cursor + 6].is_ascii_whitespace()
+        {
+            out.push_str("Bearer <redacted>");
+            cursor += 6;
+            while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
+                cursor += 1;
+            }
+            while cursor < bytes.len() && !bytes[cursor].is_ascii_whitespace() {
+                cursor += 1;
+            }
+        } else {
+            let Some(ch) = input[cursor..].chars().next() else {
+                break;
+            };
+            out.push(ch);
+            cursor += ch.len_utf8();
+        }
+    }
+    out
+}
+
+fn redact_known_secret_substrings(input: &str) -> String {
+    let mut current = input.to_owned();
+    for prefix in AUDIT_SECRET_PREFIXES {
+        let mut out = String::with_capacity(current.len());
+        let mut cursor = 0usize;
+        while let Some(rel) = current[cursor..].find(prefix) {
+            let start = cursor + rel;
+            let after_start = start + prefix.len();
+            let after = &current[after_start..];
+            let token_bytes: usize = after
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+                .map(char::len_utf8)
+                .sum();
+            if token_bytes >= 6 {
+                out.push_str(&current[cursor..start]);
+                out.push_str("<redacted>");
+                cursor = after_start + token_bytes;
+            } else {
+                out.push_str(&current[cursor..after_start]);
+                cursor = after_start;
+            }
+        }
+        out.push_str(&current[cursor..]);
+        current = out;
+    }
+    current
+}
+
+fn redact_hex_digests(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut cursor = 0usize;
+    let bytes = input.as_bytes();
+    while cursor < bytes.len() {
+        if bytes[cursor].is_ascii_hexdigit() {
+            let start = cursor;
+            while cursor < bytes.len() && bytes[cursor].is_ascii_hexdigit() {
+                cursor += 1;
+            }
+            if cursor - start >= 64 {
+                out.push_str("<redacted-hex>");
+            } else {
+                out.push_str(&input[start..cursor]);
+            }
+        } else {
+            let Some(ch) = input[cursor..].chars().next() else {
+                break;
+            };
+            out.push(ch);
+            cursor += ch.len_utf8();
+        }
+    }
+    out
+}
+
+fn truncate_chars(input: &str, max_chars: usize) -> String {
+    let mut iter = input.chars();
+    let mut out = String::new();
+    for _ in 0..max_chars {
+        match iter.next() {
+            Some(c) => out.push(c),
+            None => return out,
+        }
+    }
+    if iter.next().is_some() {
+        // Reserve 3 chars for ellipsis within max_chars.
+        while out.chars().count() > max_chars.saturating_sub(3) {
+            out.pop();
+        }
+        out.push_str("...");
+    }
+    out
+}
 
 /// Structured audit record emitted for every MCP HTTP request.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -55,42 +193,45 @@ impl McpAuditRecord {
             .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
             .unwrap_or(0);
 
+        let method_raw = method.into();
+        let decision_raw = decision.into();
+
         Self {
             timestamp_ms,
-            token_id: principal.map(|p| p.token_id.clone()),
+            token_id: principal.map(|p| sanitize_audit_field(&p.token_id)),
             trust_zone: principal.map(|p| p.trust_zone),
-            org: principal.map(|p| p.org.clone()),
-            workspace: principal.map(|p| p.workspace.clone()),
-            pod: principal.and_then(|p| p.pod.clone()),
-            agent: principal.map(|p| p.agent.clone()),
-            method: method.into(),
+            org: principal.map(|p| sanitize_audit_field(&p.org)),
+            workspace: principal.map(|p| sanitize_audit_field(&p.workspace)),
+            pod: principal.and_then(|p| p.pod.as_deref().map(sanitize_audit_field)),
+            agent: principal.map(|p| sanitize_audit_field(&p.agent)),
+            method: sanitize_audit_field(&method_raw),
             tool: None,
             target: None,
-            decision: decision.into(),
+            decision: sanitize_audit_field(&decision_raw),
             matched_rule: None,
             status_code,
             duration_ms,
         }
     }
 
-    /// Attach tool name.
+    /// Attach sanitized tool name.
     #[must_use]
     pub fn with_tool(mut self, tool: Option<String>) -> Self {
-        self.tool = tool;
+        self.tool = tool.map(|t| sanitize_audit_field(&t));
         self
     }
 
-    /// Attach ACL target scope.
+    /// Attach sanitized ACL target scope.
     #[must_use]
     pub fn with_target(mut self, target: Option<String>) -> Self {
-        self.target = target;
+        self.target = target.map(|t| sanitize_audit_field(&t));
         self
     }
 
-    /// Attach matched ACL rule ID.
+    /// Attach sanitized matched ACL rule ID.
     #[must_use]
     pub fn with_matched_rule(mut self, matched_rule: Option<String>) -> Self {
-        self.matched_rule = matched_rule;
+        self.matched_rule = matched_rule.map(|r| sanitize_audit_field(&r));
         self
     }
 }
@@ -174,5 +315,27 @@ impl AuditSink for MemoryAuditSink {
         if let Ok(mut guard) = self.entries.lock() {
             guard.push(entry.clone());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_audit_field_redacts_secrets_and_caps_length() {
+        assert!(!sanitize_audit_field("layer:ghp_z9z9z9z9z9z9z9z9z9z9z9z9").contains("ghp_z9"));
+        assert!(!sanitize_audit_field("Authorization: Bearer secret123").contains("secret123"));
+        assert!(
+            !sanitize_audit_field("https://user:SuperSecret@git.example/repo.git")
+                .contains("SuperSecret")
+        );
+        let hex64 = "a".repeat(64);
+        assert!(!sanitize_audit_field(&hex64).contains(&hex64));
+
+        let long = "x".repeat(500);
+        let capped = sanitize_audit_field(&long);
+        assert!(capped.chars().count() <= MAX_AUDIT_FIELD_LEN);
+        assert!(capped.ends_with("..."));
     }
 }
