@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="./favicon.svg" alt="agent-dots icon" width="96" height="96" />
+</p>
+
 # agent-dots
 
 Object-oriented multi-harness dotfile and AI agent configuration sync.
