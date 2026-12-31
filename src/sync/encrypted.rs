@@ -786,11 +786,7 @@ pub fn rebase_json_payload(base: &[u8], remote: &[u8], local: &[u8]) -> Result<R
 }
 
 /// Built-in deterministic line-based 3-way merge adapter for [`sync_with_rebase`].
-pub fn rebase_lines_payload(
-    base: &[u8],
-    remote: &[u8],
-    local: &[u8],
-) -> Result<RebaseMergeResult> {
+pub fn rebase_lines_payload(base: &[u8], remote: &[u8], local: &[u8]) -> Result<RebaseMergeResult> {
     let base_str = std::str::from_utf8(base)
         .map_err(|err| Error::Store(format!("base payload is not valid UTF-8 text: {err}")))?;
     let remote_str = std::str::from_utf8(remote)

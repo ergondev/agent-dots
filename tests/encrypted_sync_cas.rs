@@ -113,7 +113,8 @@ fn encrypt_decrypt_roundtrip_and_aad_ciphertext_tamper_rejection() {
     .unwrap_or_else(|err| panic!("seal failed: {err}"));
 
     // Round-trip succeeds with matching keyring and untouched metadata.
-    let decrypted = open_envelope(&keyring, &env).unwrap_or_else(|err| panic!("open failed: {err}"));
+    let decrypted =
+        open_envelope(&keyring, &env).unwrap_or_else(|err| panic!("open failed: {err}"));
     assert_eq!(decrypted, plaintext);
 
     // Wrong key fails closed.
