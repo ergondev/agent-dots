@@ -1,12 +1,18 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img">
-  <title>Six-Node Prompt</title>
-  <path fill="none" stroke="#7C5CFF" stroke-width="5" stroke-linejoin="round" d="m11 11 13.5 10.5L38 32 24.5 42.5 11 53"/>
-  <g fill="#7C5CFF">
-    <circle cx="11" cy="11" r="7.5"/>
-    <circle cx="24.5" cy="21.5" r="7.5"/>
-    <circle cx="38" cy="32" r="7.5"/>
-    <circle cx="24.5" cy="42.5" r="7.5"/>
-    <circle cx="11" cy="53" r="7.5"/>
-  </g>
-  <circle cx="53" cy="53" r="7.5" fill="#E6399B"/>
-</svg>
+<svg xmlns="http://www.w3.org/2000/svg" class="ei ei-a" data-state="idle" data-project="agent-dots" viewBox="0 0 128 128" width="128" height="128" role="img"><title>agent-dots</title><style>.ei{display:block;overflow:visible}.ei :is(.core,.glow,.cap,.halo,.term,.badge,.piece,.shp,.gem,.half,.shine){transform-box:fill-box;transform-origin:center}.ei stop{transition:stop-color .35s ease}.ei-a[data-state=idle] .core{animation:ea-breathe 4.8s ease-in-out infinite}.ei-a[data-state=thinking] .core{animation:ea-beat 1.2s ease-in-out infinite}@keyframes ea-breathe{0%,100%{transform:scale(1)}50%{transform:scale(1.06)}}@keyframes ea-beat{0%,100%{transform:scale(1)}22%{transform:scale(1.12)}60%{transform:scale(.96)}}@media (prefers-reduced-motion:reduce){.ei *,.ei stop{animation:none!important;transition:none!important}}</style><defs>
+<linearGradient id="it" gradientUnits="userSpaceOnUse" x1="26" y1="20" x2="104" y2="108"><stop class="t0" offset="0" stop-color="#7B61FF"/><stop class="t1" offset="0.35" stop-color="#9058F5"/><stop class="t2" offset="0.7" stop-color="#BC50E0"/><stop class="t3" offset="1" stop-color="#EC4899"/></linearGradient>
+<linearGradient id="ib" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#232B3B"/><stop offset=".5" stop-color="#141A26"/><stop offset="1" stop-color="#0A0E16"/></linearGradient>
+<linearGradient id="ir" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#fff" stop-opacity=".34"/><stop offset=".45" stop-color="#fff" stop-opacity=".08"/><stop offset="1" stop-color="#fff" stop-opacity=".05"/></linearGradient>
+</defs><clipPath id="ik"><rect width="128" height="128" rx="29"/></clipPath><rect width="128" height="128" rx="29" fill="url(#ib)"/><g clip-path="url(#ik)"><g transform="translate(64 64) scale(0.92) translate(-64 -64)">
+<g transform="translate(0 2.4)" opacity=".55">
+  <path d="M36 30 L72 64 L36 98" fill="none" stroke="#02040a" stroke-width="11" stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="36" cy="30" r="11.5" fill="#02040a"/><circle cx="54" cy="47" r="11.5" fill="#02040a"/><circle cx="72" cy="64" r="11.5" fill="#02040a"/><circle cx="54" cy="81" r="11.5" fill="#02040a"/><circle cx="36" cy="98" r="11.5" fill="#02040a"/>
+  <circle cx="92" cy="93" r="12.5" fill="#02040a"/>
+</g>
+<path d="M36 30 L72 64 L36 98" fill="none" stroke="url(#it)" stroke-width="10" stroke-linecap="round" stroke-linejoin="round"/>
+<g fill="url(#it)">
+  <circle cx="36" cy="30" r="11.5"/><circle cx="54" cy="47" r="11.5"/><circle cx="72" cy="64" r="11.5"/><circle cx="54" cy="81" r="11.5"/><circle cx="36" cy="98" r="11.5"/>
+</g>
+<g class="core">
+  <circle cx="92" cy="93" r="12.5" fill="url(#it)"/>
+</g>
+</g></g><rect x=".75" y=".75" width="126.5" height="126.5" rx="28.3" fill="none" stroke="url(#ir)" stroke-width="1.5"/></svg>
