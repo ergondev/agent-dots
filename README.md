@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="./favicon.svg" alt="agent-dots icon" width="96" height="96" />
+  <img src="./banner.png" alt="agent-dots" width="100%" />
 </p>
 
 # agent-dots
