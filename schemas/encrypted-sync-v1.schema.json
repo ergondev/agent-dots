@@ -1,0 +1,134 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/ergondev/agent-dots/schemas/encrypted-sync-v1.schema.json",
+  "title": "EncryptedSyncEnvelopeV1",
+  "description": "Canonical JSON Schema Draft 2020-12 contract for encrypted-sync-v1 AEAD envelopes with epoch/revision CAS fencing. Canonical length-prefixed AEAD AAD binds (schema_version, namespace, node_id, epoch, revision, parent_revision, key_id).",
+  "$ref": "#/$defs/EncryptedSyncEnvelope",
+  "$defs": {
+    "NonEmptyString": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "\\S"
+    },
+    "Namespace": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256,
+      "pattern": "^[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*$",
+      "description": "Logical sync namespace path with safe POSIX segments (no leading/trailing slashes, no '..' traversal)."
+    },
+    "Sha256Hex": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$",
+      "description": "Lowercase hexadecimal SHA-256 digest of the decrypted plaintext payload."
+    },
+    "Base64String": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9+/]+={0,2}$",
+      "description": "Standard RFC 4648 base64-encoded binary field."
+    },
+    "EncryptedSyncEnvelope": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "namespace",
+        "node_id",
+        "epoch",
+        "revision",
+        "parent_revision",
+        "key_id",
+        "nonce",
+        "ciphertext",
+        "payload_sha256"
+      ],
+      "properties": {
+        "schema_version": {
+          "const": "encrypted-sync-v1"
+        },
+        "namespace": {
+          "$ref": "#/$defs/Namespace"
+        },
+        "node_id": {
+          "$ref": "#/$defs/NonEmptyString"
+        },
+        "epoch": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Monotonic fencing epoch incremented on leader failover or partition recovery."
+        },
+        "revision": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Monotonic revision number for this envelope within the namespace."
+        },
+        "parent_revision": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Previous revision this envelope builds upon (0 for initial write)."
+        },
+        "key_id": {
+          "$ref": "#/$defs/NonEmptyString",
+          "description": "Identifier of the symmetric AEAD key used to seal this envelope."
+        },
+        "nonce": {
+          "$ref": "#/$defs/Base64String",
+          "description": "Standard base64-encoded 96-bit (12-byte) ChaCha20-Poly1305 nonce."
+        },
+        "ciphertext": {
+          "$ref": "#/$defs/Base64String",
+          "description": "Standard base64-encoded AEAD ciphertext concatenated with its 16-byte Poly1305 tag."
+        },
+        "payload_sha256": {
+          "$ref": "#/$defs/Sha256Hex",
+          "description": "Lowercase hex SHA-256 digest of the plaintext payload, verified in constant time after decryption."
+        }
+      }
+    },
+    "CasConflictReason": {
+      "type": "string",
+      "enum": ["stale_epoch", "stale_revision", "revision_mismatch"]
+    },
+    "CasConflict": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "namespace",
+        "expected_epoch",
+        "expected_revision",
+        "current_epoch",
+        "current_revision",
+        "current_holder_node_id",
+        "reason"
+      ],
+      "properties": {
+        "namespace": {
+          "$ref": "#/$defs/Namespace"
+        },
+        "expected_epoch": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "expected_revision": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "current_epoch": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "current_revision": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "current_holder_node_id": {
+          "$ref": "#/$defs/NonEmptyString"
+        },
+        "reason": {
+          "$ref": "#/$defs/CasConflictReason"
+        }
+      }
+    }
+  }
+}

@@ -11,9 +11,13 @@ use crate::{Error, Result};
 /// Write `bytes` atomically to `target_path` using a sibling temporary file and `persist`.
 ///
 /// Creates missing parent directories, applies `mode` (when specified on Unix), flushes
-/// contents with `sync_all`, and renames atomically into place.
+/// contents with `sync_all`, renames atomically into place, and fsyncs the parent directory
+/// on Unix so acknowledged writes survive power failure.
 pub fn atomic_write(target_path: &Path, bytes: &[u8], mode: Option<u32>) -> Result<()> {
-    let parent = target_path.parent().unwrap_or_else(|| Path::new("."));
+    let parent = match target_path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
     fs::create_dir_all(parent).map_err(|source| Error::Io {
         path: parent.to_path_buf(),
         source,
@@ -50,6 +54,18 @@ pub fn atomic_write(target_path: &Path, bytes: &[u8], mode: Option<u32>) -> Resu
         path: target_path.to_path_buf(),
         source: err.error,
     })?;
+
+    #[cfg(unix)]
+    {
+        let dir = fs::File::open(parent).map_err(|source| Error::Io {
+            path: parent.to_path_buf(),
+            source,
+        })?;
+        dir.sync_all().map_err(|source| Error::Io {
+            path: parent.to_path_buf(),
+            source,
+        })?;
+    }
 
     Ok(())
 }

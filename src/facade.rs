@@ -14,9 +14,11 @@ use crate::ir::ResolvedConfig;
 use crate::lint::{LintReport, LintRunner};
 use crate::secrets::ResolverRegistry;
 use crate::sync::{
-    ApplyReport, DiffReport, ExportOptions, ExportReport, RollbackReport,
+    ApplyReport, CasSyncStore, DiffReport, EncryptedSyncEnvelope, ExportOptions, ExportReport,
+    RebaseMergeResult, RebaseSyncOutcome, RollbackReport, SealParams, SyncHead, SyncKeyring,
     collect_planned_files_with_scope, collect_private_url_patterns, execute_rollback,
-    run_apply_with_patterns, run_diff_with_patterns, run_export,
+    open_envelope, run_apply_with_patterns, run_diff_with_patterns, run_export, seal_envelope,
+    sync_with_rebase,
 };
 
 /// Request configuration for [`DotsClient::resolve`] and derived operations.
@@ -216,5 +218,68 @@ impl DotsClient {
             export_opts.config_dir = Some(request.config_dir.clone());
         }
         run_export(&resolved, &planned, &export_opts)
+    }
+
+    /// Seal a plaintext payload into an `encrypted-sync-v1` AEAD envelope binding
+    /// `(schema_version, namespace, node_id, epoch, revision, parent_revision, key_id)` as AAD.
+    pub fn encrypt_sync_envelope(
+        &self,
+        keyring: &SyncKeyring,
+        params: &SealParams<'_>,
+        plaintext: &[u8],
+    ) -> Result<EncryptedSyncEnvelope> {
+        seal_envelope(keyring, params, plaintext)
+    }
+
+    /// Decrypt and verify an `encrypted-sync-v1` AEAD envelope, failing closed on any tamper
+    /// or cross-epoch/cross-namespace replay.
+    pub fn decrypt_sync_envelope(
+        &self,
+        keyring: &SyncKeyring,
+        envelope: &EncryptedSyncEnvelope,
+    ) -> Result<Vec<u8>> {
+        open_envelope(keyring, envelope)
+    }
+
+    /// Commit an encrypted sync envelope via CAS fencing, returning [`Error::CasConflict`]
+    /// (`409 Conflict`) if the caller presents a stale epoch or revision.
+    pub fn cas_push_encrypted(
+        &self,
+        store: &dyn CasSyncStore,
+        envelope: &EncryptedSyncEnvelope,
+        expected_epoch: u64,
+        expected_revision: u64,
+    ) -> Result<SyncHead> {
+        store.compare_and_swap(envelope, expected_epoch, expected_revision)
+    }
+
+    /// Push local state through a CAS sync store with deterministic zero-data-loss
+    /// fetch-and-rebase on `409 Conflict`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn cas_sync_with_rebase(
+        &self,
+        store: &dyn CasSyncStore,
+        keyring: &SyncKeyring,
+        namespace: &str,
+        node_id: &str,
+        base_payload: &[u8],
+        local_payload: &[u8],
+        expected_epoch: u64,
+        expected_revision: u64,
+        max_retries: usize,
+        merger: impl Fn(&[u8], &[u8], &[u8]) -> Result<RebaseMergeResult>,
+    ) -> Result<RebaseSyncOutcome> {
+        sync_with_rebase(
+            store,
+            keyring,
+            namespace,
+            node_id,
+            base_payload,
+            local_payload,
+            expected_epoch,
+            expected_revision,
+            max_retries,
+            merger,
+        )
     }
 }

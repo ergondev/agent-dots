@@ -27,6 +27,7 @@ use crate::mcp::transport::{
 };
 use crate::secrets::SECRET_SCHEME;
 use crate::store::{StoreOrchestrator, StoreStackConfig};
+use crate::sync::LocalCasSyncStore;
 use crate::{Error, Result};
 
 /// Default maximum HTTP request body size (1 MiB).
@@ -451,6 +452,9 @@ impl McpServer {
             .map(|s| (s.id().to_owned(), Mutex::new(())))
             .collect();
 
+        let state_dir = config.state_dir.unwrap_or(default_state_dir);
+        let cas_sync_store = LocalCasSyncStore::new(state_dir.join("cas-sync"))?;
+
         let tools = ToolContext {
             config_dir: config.config_dir.unwrap_or(default_config_dir),
             overlay_dirs: if config.overlay_dirs.is_empty() {
@@ -458,7 +462,7 @@ impl McpServer {
             } else {
                 config.overlay_dirs
             },
-            state_dir: config.state_dir.unwrap_or(default_state_dir),
+            state_dir,
             target_dir: config.target_dir.unwrap_or(default_target_dir),
             private_url_patterns,
             allowed_secret_refs: config.allowed_secret_refs,
@@ -468,6 +472,7 @@ impl McpServer {
             store_locks,
             client: DotsClient::new(),
             orchestrator,
+            cas_sync_store,
         };
 
         Ok(Arc::new(Self {
@@ -1123,6 +1128,27 @@ impl McpServer {
                     ),
                 };
             }
+            Err(ToolError::Conflict(conflict)) => {
+                let body = json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": {
+                        "code": -32009,
+                        "message": conflict.to_string(),
+                        "data": conflict,
+                    }
+                });
+                let payload = serde_json::to_vec(&body).unwrap_or_default();
+                return DispatchOutcome {
+                    principal: Some(principal),
+                    method: "tools/call".to_owned(),
+                    tool: Some(tool_name),
+                    target: None,
+                    decision: "cas_conflict",
+                    matched_rule: None,
+                    response: HttpResponse::json(409, "Conflict", payload),
+                };
+            }
             Err(ToolError::Execution(msg)) => {
                 return DispatchOutcome {
                     principal: Some(principal),
@@ -1242,6 +1268,27 @@ impl McpServer {
                 matched_rule,
                 response: HttpResponse::jsonrpc_error(503, "Service Unavailable", id, -32603, msg),
             },
+            Err(ToolError::Conflict(conflict)) => {
+                let body = json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": {
+                        "code": -32009,
+                        "message": conflict.to_string(),
+                        "data": conflict,
+                    }
+                });
+                let payload = serde_json::to_vec(&body).unwrap_or_default();
+                DispatchOutcome {
+                    principal: Some(principal),
+                    method: "tools/call".to_owned(),
+                    tool: Some(tool_name),
+                    target: Some(target),
+                    decision: "cas_conflict",
+                    matched_rule,
+                    response: HttpResponse::json(409, "Conflict", payload),
+                }
+            }
             Err(ToolError::Execution(msg)) => DispatchOutcome {
                 principal: Some(principal),
                 method: "tools/call".to_owned(),

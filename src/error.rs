@@ -41,6 +41,9 @@ pub enum Error {
     #[error("drift or conflict detected: {0}")]
     DriftOrConflict(String),
 
+    #[error("{0}")]
+    CasConflict(crate::sync::CasConflict),
+
     #[error("inheritance resolution failed: {0}")]
     Resolution(#[from] crate::engine::ResolutionError),
 
@@ -82,12 +85,21 @@ impl Error {
             | Self::Store(_)
             | Self::Mcp(_)
             | Self::NotImplemented { .. } => exit_code::RUNTIME_ERROR,
-            Self::DriftOrConflict(_) => exit_code::DRIFT_OR_CONFLICT,
+            Self::DriftOrConflict(_) | Self::CasConflict(_) => exit_code::DRIFT_OR_CONFLICT,
             Self::Resolution(_) => exit_code::RESOLUTION_ERROR,
             Self::PolicyViolation(_) | Self::LintFailure(_) | Self::TrustBoundary(_) => {
                 exit_code::POLICY_VIOLATION
             }
             Self::SecretResolution(_) => exit_code::SECRET_RESOLUTION,
+        }
+    }
+
+    /// Return the structured [`crate::sync::CasConflict`] when this error is a `409 CAS` conflict.
+    #[must_use]
+    pub const fn as_cas_conflict(&self) -> Option<&crate::sync::CasConflict> {
+        match self {
+            Self::CasConflict(conflict) => Some(conflict),
+            _ => None,
         }
     }
 

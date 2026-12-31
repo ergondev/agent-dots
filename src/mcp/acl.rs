@@ -20,10 +20,11 @@ pub const KNOWN_TOOLS: &[&str] = &[
     "dots_add_memory",
     "dots_update_rule",
     "dots_sync_stores",
+    "dots_cas_sync",
 ];
 
 /// Known ACL target namespace prefixes.
-pub const KNOWN_TARGET_PREFIXES: &[&str] = &["repo:", "layer:", "node:", "store:"];
+pub const KNOWN_TARGET_PREFIXES: &[&str] = &["repo:", "layer:", "node:", "store:", "namespace:"];
 
 /// Effect of an [`McpAclRule`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -98,7 +99,7 @@ impl McpAclRule {
                     _ => {
                         return Err(Error::Mcp(format!(
                             "ACL rule '{}' references invalid target pattern '{target}' \
-                             (expected '*', or one of repo:/layer:/node:/store: with non-empty suffix)",
+                             (expected '*', or one of repo:/layer:/node:/store:/namespace: with non-empty suffix)",
                             self.id
                         )));
                     }
@@ -297,6 +298,7 @@ fn is_blanket_deny_for_tool(targets: &[String], tool: &str) -> bool {
         "dots_explain" | "dots_diff" | "dots_apply" => targets.iter().any(|t| t == "node:*"),
         "dots_add_memory" | "dots_update_rule" => targets.iter().any(|t| t == "layer:*"),
         "dots_sync_stores" => targets.iter().any(|t| t == "store:*"),
+        "dots_cas_sync" => targets.iter().any(|t| t == "namespace:*"),
         "dots_list_layers" => {
             targets.iter().any(|t| t == "layer:*") && targets.iter().any(|t| t == "repo:*")
         }

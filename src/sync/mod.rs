@@ -1,6 +1,7 @@
 //! Four-state sync engine, atomic staging, unified diff, apply, and rollback.
 
 pub mod diff;
+pub mod encrypted;
 pub mod export;
 pub mod harvest;
 pub mod merge3;
@@ -28,6 +29,13 @@ use crate::secrets::{ResolverRegistry, resolve_for_apply};
 use crate::{Error, Result, sha256_hex};
 
 pub use diff::{REDACTED_SECRET_DIFF_SUMMARY, render_unified_diff};
+pub use encrypted::{
+    CasConflict, CasConflictReason, CasSyncStore, ENCRYPTED_SYNC_SCHEMA_VERSION,
+    EncryptedSyncEnvelope, HTTP_STATUS_CONFLICT, LocalCasSyncStore, RebaseMergeResult,
+    RebaseSyncOutcome, SYNC_KEY_BYTES, SYNC_NONCE_BYTES, SealParams, SyncHead, SyncKey,
+    SyncKeyring, open_envelope, rebase_json_payload, rebase_lines_payload, seal_envelope,
+    seal_envelope_with_nonce, sync_with_rebase, validate_namespace,
+};
 pub use export::{
     ExportOptions, ExportReport, ExportedFileEntry, compute_manifest_sha256, run_export,
 };
