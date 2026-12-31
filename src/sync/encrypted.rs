@@ -500,6 +500,22 @@ impl LocalCasSyncStore {
         &self.root
     }
 
+    /// Atomically read the namespace head and envelope under a single namespace lock,
+    /// validating that the stored head and envelope match `namespace` and are mutually
+    /// consistent (rejecting cross-namespace or stale-revision/payload replays).
+    pub fn fetch_verified(
+        &self,
+        namespace: &str,
+    ) -> Result<(Option<SyncHead>, Option<EncryptedSyncEnvelope>)> {
+        self.with_locked_namespace(namespace, |ns_dir| {
+            let Some(rec) = Self::read_record(ns_dir)? else {
+                return Ok((None, None));
+            };
+            validate_head_and_envelope(namespace, &rec.head, rec.envelope.as_ref())?;
+            Ok((Some(rec.head), rec.envelope))
+        })
+    }
+
     fn namespace_dir(&self, namespace: &str) -> Result<PathBuf> {
         validate_namespace(namespace)?;
         let mut dir = self.root.clone();
@@ -1051,17 +1067,82 @@ fn validate_fetched_envelope(
             remote_env.namespace
         )));
     }
-    if remote_env.epoch < cur_epoch {
-        return Err(Error::Store(format!(
-            "replayed envelope epoch {} is behind caller epoch {cur_epoch} for namespace '{namespace}'",
-            remote_env.epoch
-        )));
-    }
     if remote_env.revision < cur_rev || remote_env.revision < conflict.current_revision {
         return Err(Error::Store(format!(
             "replayed envelope revision {} is behind expected rev={cur_rev} / conflict rev={} for namespace '{namespace}'",
             remote_env.revision, conflict.current_revision
         )));
+    }
+    // `advance_epoch` preserves the previously committed envelope without re-sealing it,
+    // so after multiple failovers without an intervening write, `remote_env.epoch` can
+    // legitimately be lower than `cur_epoch` when `remote_env.revision == cur_rev`.
+    // At any strictly newer revision, the envelope must come from `>= cur_epoch`.
+    if remote_env.revision > cur_rev && remote_env.epoch < cur_epoch {
+        return Err(Error::Store(format!(
+            "replayed envelope epoch {} is behind caller epoch {cur_epoch} at newer rev={} for namespace '{namespace}'",
+            remote_env.epoch, remote_env.revision
+        )));
+    }
+    Ok(())
+}
+
+/// Validate that a stored `(head, envelope)` pair read atomically for `namespace` is
+/// self-consistent and not a cross-namespace or stale-revision replay.
+fn validate_head_and_envelope(
+    namespace: &str,
+    head: &SyncHead,
+    envelope: Option<&EncryptedSyncEnvelope>,
+) -> Result<()> {
+    if head.namespace != namespace {
+        return Err(Error::Store(format!(
+            "stored head namespace mismatch: expected '{namespace}', got '{}'",
+            head.namespace
+        )));
+    }
+    match envelope {
+        Some(env) => {
+            env.validate()?;
+            if env.namespace != namespace {
+                return Err(Error::Store(format!(
+                    "replayed envelope namespace mismatch: expected '{namespace}', got '{}'",
+                    env.namespace
+                )));
+            }
+            if env.revision != head.revision {
+                return Err(Error::Store(format!(
+                    "replayed envelope revision {} does not match head revision {} for namespace '{namespace}'",
+                    env.revision, head.revision
+                )));
+            }
+            if env.epoch > head.epoch {
+                return Err(Error::Store(format!(
+                    "envelope epoch {} exceeds head epoch {} for namespace '{namespace}'",
+                    env.epoch, head.epoch
+                )));
+            }
+            match head.payload_sha256.as_deref() {
+                Some(expected_sha) if expected_sha == env.payload_sha256 => {}
+                Some(expected_sha) => {
+                    return Err(Error::Store(format!(
+                        "replayed envelope payload_sha256 '{}' does not match head '{}' for namespace '{namespace}'",
+                        env.payload_sha256, expected_sha
+                    )));
+                }
+                None => {
+                    return Err(Error::Store(format!(
+                        "stored head for namespace '{namespace}' is missing payload_sha256 for revision {}",
+                        head.revision
+                    )));
+                }
+            }
+        }
+        None if head.revision > 0 => {
+            return Err(Error::Store(format!(
+                "stored head for namespace '{namespace}' reports revision {} without an envelope",
+                head.revision
+            )));
+        }
+        None => {}
     }
     Ok(())
 }

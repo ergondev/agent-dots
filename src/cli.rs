@@ -428,6 +428,10 @@ pub struct SyncPushArgs {
     /// Maximum CAS rebase retry attempts when `--rebase-base` is provided.
     #[arg(long, default_value_t = 3)]
     pub max_retries: usize,
+
+    /// Optional output path to write the committed (possibly rebased) plaintext payload.
+    #[arg(long, value_name = "PATH")]
+    pub out: Option<PathBuf>,
 }
 
 /// Arguments for `agent-dots sync advance-epoch`.
@@ -1171,8 +1175,7 @@ fn execute_sync<W: Write>(args: SyncArgs, global: &GlobalArgs, out: &mut W) -> R
             Ok(())
         }
         SyncCommand::Fetch(cmd) => {
-            let head = store.head(&cmd.namespace)?;
-            let envelope = store.fetch_envelope(&cmd.namespace)?;
+            let (head, envelope) = store.fetch_verified(&cmd.namespace)?;
             let plaintext = if let Some(env) = &envelope {
                 if let Some(key_id) = cmd.key_id.as_deref() {
                     let keyring = load_cli_keyring(key_id, cmd.key_file.as_deref())?;
@@ -1262,16 +1265,21 @@ fn execute_sync<W: Write>(args: SyncArgs, global: &GlobalArgs, out: &mut W) -> R
                 match outcome {
                     RebaseSyncOutcome::Committed {
                         head,
+                        payload: merged_payload,
                         attempts,
                         rebased,
-                        ..
                     } => {
+                        if let Some(out_path) = &cmd.out {
+                            atomic_write(out_path, &merged_payload, Some(0o600))?;
+                        }
                         if global.json {
                             let payload = serde_json::json!({
                                 "status": "committed",
                                 "head": head,
                                 "attempts": attempts,
                                 "rebased": rebased,
+                                "merged_bytes": merged_payload.len(),
+                                "out": cmd.out,
                             });
                             let rendered = serde_json::to_string_pretty(&payload)?;
                             writeln!(out, "{rendered}").map_err(|source| Error::Io {

@@ -1227,3 +1227,204 @@ fn mcp_http_dots_cas_sync_returns_409_conflict_and_jsonrpc_32009() {
     server.begin_drain();
     let _ = handle.join();
 }
+
+#[test]
+fn cli_sync_fetch_rejects_cross_namespace_and_stale_revision_replay() {
+    use std::process::Command;
+
+    let dir = tempdir().unwrap_or_else(|err| panic!("tempdir failed: {err}"));
+    let store_dir = dir.path().join("cas-store");
+    let key_file = dir.path().join("sync.key");
+    let key_hex = "ab".repeat(32);
+    std::fs::write(&key_file, &key_hex).unwrap_or_else(|err| panic!("write key: {err}"));
+    let keyring = test_keyring("k-cli-replay", 0xAB);
+    let store =
+        LocalCasSyncStore::new(&store_dir).unwrap_or_else(|err| panic!("open store: {err}"));
+    let bin = env!("CARGO_BIN_EXE_agent-dots");
+
+    // Seed target namespace with revision 1 and revision 2.
+    let target_ns = "workspace/target";
+    let env1 = seal_envelope(
+        &keyring,
+        &SealParams {
+            namespace: target_ns,
+            node_id: "node-a",
+            epoch: 0,
+            revision: 1,
+            parent_revision: 0,
+        },
+        br#"{"v":1}"#,
+    )
+    .unwrap_or_else(|err| panic!("seal env1: {err}"));
+    store
+        .compare_and_swap(&env1, 0, 0)
+        .unwrap_or_else(|err| panic!("cas rev1: {err}"));
+    let env2 = seal_envelope(
+        &keyring,
+        &SealParams {
+            namespace: target_ns,
+            node_id: "node-a",
+            epoch: 0,
+            revision: 2,
+            parent_revision: 1,
+        },
+        br#"{"v":2}"#,
+    )
+    .unwrap_or_else(|err| panic!("seal env2: {err}"));
+    store
+        .compare_and_swap(&env2, 0, 1)
+        .unwrap_or_else(|err| panic!("cas rev2: {err}"));
+
+    let head_path = store_dir.join("workspace").join("target").join("head.json");
+    let orig_bytes =
+        std::fs::read(&head_path).unwrap_or_else(|err| panic!("read head.json: {err}"));
+    let orig_json: serde_json::Value =
+        serde_json::from_slice(&orig_bytes).unwrap_or_else(|err| panic!("parse head.json: {err}"));
+
+    // 1. Tamper stored envelope with a validly sealed envelope from ANOTHER namespace.
+    let other_env = seal_envelope(
+        &keyring,
+        &SealParams {
+            namespace: "workspace/other",
+            node_id: "node-b",
+            epoch: 0,
+            revision: 2,
+            parent_revision: 1,
+        },
+        br#"{"injected":true}"#,
+    )
+    .unwrap_or_else(|err| panic!("seal other_env: {err}"));
+    let mut cross_ns_record = orig_json.clone();
+    cross_ns_record["envelope"] =
+        serde_json::to_value(&other_env).unwrap_or_else(|err| panic!("to_value: {err}"));
+    std::fs::write(
+        &head_path,
+        serde_json::to_vec_pretty(&cross_ns_record).unwrap_or_else(|err| panic!("encode: {err}")),
+    )
+    .unwrap_or_else(|err| panic!("write cross_ns head.json: {err}"));
+
+    let out_cross = Command::new(bin)
+        .args([
+            "--json",
+            "sync",
+            "--store-dir",
+            store_dir.to_str().unwrap_or_default(),
+            "fetch",
+            "--namespace",
+            target_ns,
+            "--key-id",
+            "k-cli-replay",
+            "--key-file",
+            key_file.to_str().unwrap_or_default(),
+        ])
+        .output()
+        .unwrap_or_else(|err| panic!("run fetch cross_ns: {err}"));
+    assert!(
+        !out_cross.status.success(),
+        "CLI fetch must reject cross-namespace envelope replay, stdout={}",
+        String::from_utf8_lossy(&out_cross.stdout)
+    );
+
+    // 2. Tamper stored envelope with an OLDER revision (rev 1) under a rev 2 head.
+    let mut stale_rev_record = orig_json;
+    stale_rev_record["envelope"] =
+        serde_json::to_value(&env1).unwrap_or_else(|err| panic!("to_value env1: {err}"));
+    std::fs::write(
+        &head_path,
+        serde_json::to_vec_pretty(&stale_rev_record).unwrap_or_else(|err| panic!("encode: {err}")),
+    )
+    .unwrap_or_else(|err| panic!("write stale_rev head.json: {err}"));
+
+    let out_stale = Command::new(bin)
+        .args([
+            "--json",
+            "sync",
+            "--store-dir",
+            store_dir.to_str().unwrap_or_default(),
+            "fetch",
+            "--namespace",
+            target_ns,
+            "--key-id",
+            "k-cli-replay",
+            "--key-file",
+            key_file.to_str().unwrap_or_default(),
+        ])
+        .output()
+        .unwrap_or_else(|err| panic!("run fetch stale_rev: {err}"));
+    assert!(
+        !out_stale.status.success(),
+        "CLI fetch must reject stale-revision envelope replay under newer head, stdout={}",
+        String::from_utf8_lossy(&out_stale.stdout)
+    );
+}
+
+#[test]
+fn sync_with_rebase_succeeds_after_two_failovers_without_intervening_write() {
+    let dir = tempdir().unwrap_or_else(|err| panic!("tempdir failed: {err}"));
+    let store =
+        LocalCasSyncStore::new(dir.path().join("cas")).unwrap_or_else(|err| panic!("store: {err}"));
+    let keyring = test_keyring("k-two-failovers", 0xDD);
+    let ns = "workspace/failover";
+
+    // Initial write at epoch=0, rev=1.
+    let base = br#"{"a":1,"b":1}"#;
+    let env1 = seal_envelope(
+        &keyring,
+        &SealParams {
+            namespace: ns,
+            node_id: "node-a",
+            epoch: 0,
+            revision: 1,
+            parent_revision: 0,
+        },
+        base,
+    )
+    .unwrap_or_else(|err| panic!("seal env1: {err}"));
+    store
+        .compare_and_swap(&env1, 0, 0)
+        .unwrap_or_else(|err| panic!("cas rev1: {err}"));
+
+    // Two consecutive failovers (epoch 0 -> 1 -> 2) with NO intervening write.
+    // The stored envelope remains at epoch=0, rev=1 while head is epoch=2, rev=1.
+    let h1 = store
+        .advance_epoch(ns, "node-b", 0)
+        .unwrap_or_else(|err| panic!("advance 0->1: {err}"));
+    assert_eq!((h1.epoch, h1.revision), (1, 1));
+    let h2 = store
+        .advance_epoch(ns, "node-c", 1)
+        .unwrap_or_else(|err| panic!("advance 1->2: {err}"));
+    assert_eq!((h2.epoch, h2.revision), (2, 1));
+
+    // Caller believes epoch=1, rev=1 (behind head epoch=2, ahead of stored envelope epoch=0).
+    // Rebase must adopt epoch=2 and commit rev=2 cleanly.
+    let outcome = sync_with_rebase(
+        &store,
+        &keyring,
+        ns,
+        "node-c",
+        base,
+        br#"{"a":1,"b":1,"c":2}"#,
+        1,
+        1,
+        3,
+        rebase_json_payload,
+    )
+    .unwrap_or_else(|err| panic!("sync_with_rebase after two failovers: {err}"));
+
+    match outcome {
+        RebaseSyncOutcome::Committed {
+            head,
+            payload,
+            rebased,
+            ..
+        } => {
+            assert!(rebased, "should have rebased onto epoch 2");
+            assert_eq!(head.epoch, 2);
+            assert_eq!(head.revision, 2);
+            let parsed: serde_json::Value =
+                serde_json::from_slice(&payload).unwrap_or_else(|err| panic!("parse: {err}"));
+            assert_eq!(parsed, serde_json::json!({"a": 1, "b": 1, "c": 2}));
+        }
+        other => panic!("expected Committed after two failovers, got {other:?}"),
+    }
+}
