@@ -1123,6 +1123,27 @@ impl McpServer {
                     ),
                 };
             }
+            Err(ToolError::Conflict(conflict)) => {
+                let body = json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": {
+                        "code": -32009,
+                        "message": conflict.to_string(),
+                        "data": conflict,
+                    }
+                });
+                let payload = serde_json::to_vec(&body).unwrap_or_default();
+                return DispatchOutcome {
+                    principal: Some(principal),
+                    method: "tools/call".to_owned(),
+                    tool: Some(tool_name),
+                    target: None,
+                    decision: "cas_conflict",
+                    matched_rule: None,
+                    response: HttpResponse::json(409, "Conflict", payload),
+                };
+            }
             Err(ToolError::Execution(msg)) => {
                 return DispatchOutcome {
                     principal: Some(principal),
@@ -1242,6 +1263,27 @@ impl McpServer {
                 matched_rule,
                 response: HttpResponse::jsonrpc_error(503, "Service Unavailable", id, -32603, msg),
             },
+            Err(ToolError::Conflict(conflict)) => {
+                let body = json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": {
+                        "code": -32009,
+                        "message": conflict.to_string(),
+                        "data": conflict,
+                    }
+                });
+                let payload = serde_json::to_vec(&body).unwrap_or_default();
+                DispatchOutcome {
+                    principal: Some(principal),
+                    method: "tools/call".to_owned(),
+                    tool: Some(tool_name),
+                    target: Some(target),
+                    decision: "cas_conflict",
+                    matched_rule,
+                    response: HttpResponse::json(409, "Conflict", payload),
+                }
+            }
             Err(ToolError::Execution(msg)) => DispatchOutcome {
                 principal: Some(principal),
                 method: "tools/call".to_owned(),

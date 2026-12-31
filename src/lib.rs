@@ -26,7 +26,13 @@ pub use mcp::{
     McpRateLimitConfig, McpServer, McpServerConfig, McpTokenRecord, McpTrustZone, TokenStore,
     serve_tcp,
 };
-pub use sync::{ExportOptions, ExportReport, ExportedFileEntry};
+pub use sync::{
+    CasConflict, CasConflictReason, CasSyncStore, ENCRYPTED_SYNC_SCHEMA_VERSION,
+    EncryptedSyncEnvelope, ExportOptions, ExportReport, ExportedFileEntry, HTTP_STATUS_CONFLICT,
+    LocalCasSyncStore, RebaseMergeResult, RebaseSyncOutcome, SealParams, SyncHead, SyncKey,
+    SyncKeyring, open_envelope, rebase_json_payload, rebase_lines_payload, seal_envelope,
+    sync_with_rebase,
+};
 
 /// Compute the lowercase hex SHA-256 digest of `bytes`.
 #[must_use]

@@ -200,6 +200,8 @@ pub enum ToolError {
     Forbidden(String),
     /// Server internal unavailability such as poisoned lock (maps to HTTP `503` / `-32603`).
     Unavailable(String),
+    /// Compare-and-swap fencing conflict (maps to HTTP `409 Conflict` / `-32009`).
+    Conflict(crate::sync::CasConflict),
     /// Tool execution failure returned as MCP tool error result (`isError: true`).
     Execution(String),
 }
@@ -1094,6 +1096,7 @@ fn handle_sync_stores(
 
 fn map_error(err: Error) -> ToolError {
     match err {
+        Error::CasConflict(conflict) => ToolError::Conflict(conflict),
         Error::Store(msg) => {
             let sanitized = sanitize_url_userinfo(&msg);
             // Hide raw git stderr / command diagnostics from MCP callers while keeping clear
