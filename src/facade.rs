@@ -221,7 +221,7 @@ impl DotsClient {
     }
 
     /// Seal a plaintext payload into an `encrypted-sync-v1` AEAD envelope binding
-    /// `(schema_version, namespace, epoch, revision, key_id)` as AAD.
+    /// `(schema_version, namespace, node_id, epoch, revision, parent_revision, key_id)` as AAD.
     pub fn encrypt_sync_envelope(
         &self,
         keyring: &SyncKeyring,

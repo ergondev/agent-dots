@@ -60,24 +60,28 @@ pub struct EncryptedSyncEnvelope {
 
 impl EncryptedSyncEnvelope {
     /// Compute the deterministic length-prefixed AAD bytes binding
-    /// `(schema_version, namespace, epoch, revision, key_id)`.
+    /// `(schema_version, namespace, node_id, epoch, revision, parent_revision, key_id)`.
     ///
     /// Length-prefixing prevents delimiter ambiguity or cross-field splicing attacks.
     #[must_use]
     pub fn canonical_aad(
         schema_version: &str,
         namespace: &str,
+        node_id: &str,
         epoch: u64,
         revision: u64,
+        parent_revision: u64,
         key_id: &str,
     ) -> Vec<u8> {
         let mut out = Vec::with_capacity(
-            schema_version.len() + namespace.len() + key_id.len() + 3 * 4 + 2 * 8,
+            schema_version.len() + namespace.len() + node_id.len() + key_id.len() + 4 * 4 + 3 * 8,
         );
         push_lp(&mut out, schema_version.as_bytes());
         push_lp(&mut out, namespace.as_bytes());
+        push_lp(&mut out, node_id.as_bytes());
         out.extend_from_slice(&epoch.to_be_bytes());
         out.extend_from_slice(&revision.to_be_bytes());
+        out.extend_from_slice(&parent_revision.to_be_bytes());
         push_lp(&mut out, key_id.as_bytes());
         out
     }
@@ -88,8 +92,10 @@ impl EncryptedSyncEnvelope {
         Self::canonical_aad(
             &self.schema_version,
             &self.namespace,
+            &self.node_id,
             self.epoch,
             self.revision,
+            self.parent_revision,
             &self.key_id,
         )
     }
@@ -262,8 +268,10 @@ pub fn seal_envelope_with_nonce(
     let aad = EncryptedSyncEnvelope::canonical_aad(
         ENCRYPTED_SYNC_SCHEMA_VERSION,
         params.namespace,
+        params.node_id,
         params.epoch,
         params.revision,
+        params.parent_revision,
         key.key_id(),
     );
 
@@ -852,6 +860,8 @@ pub fn sync_with_rebase(
                 });
             }
             Err(Error::CasConflict(conflict)) => {
+                validate_conflict_progress(namespace, cur_epoch, cur_rev, &conflict)?;
+
                 if attempt > max_retries {
                     let remote_head = store.head(namespace)?.unwrap_or(SyncHead {
                         namespace: namespace.to_owned(),
@@ -861,8 +871,23 @@ pub fn sync_with_rebase(
                         payload_sha256: None,
                     });
                     let remote_payload = match store.fetch_envelope(namespace)? {
-                        Some(remote_env) => open_envelope(keyring, &remote_env)?,
-                        None => Vec::new(),
+                        Some(remote_env) => {
+                            validate_fetched_envelope(
+                                namespace,
+                                cur_epoch,
+                                cur_rev,
+                                &conflict,
+                                &remote_env,
+                            )?;
+                            open_envelope(keyring, &remote_env)?
+                        }
+                        None if conflict.current_revision == 0 => Vec::new(),
+                        None => {
+                            return Err(Error::Store(format!(
+                                "CAS store reported revision {} for namespace '{namespace}' without a readable envelope",
+                                conflict.current_revision
+                            )));
+                        }
                     };
                     return Ok(RebaseSyncOutcome::NeedsResolution {
                         conflict,
@@ -875,17 +900,26 @@ pub fn sync_with_rebase(
                 }
 
                 let Some(remote_env) = store.fetch_envelope(namespace)? else {
+                    if cur_rev != 0 || conflict.current_revision != 0 {
+                        return Err(Error::Store(format!(
+                            "CAS store missing envelope for namespace '{namespace}' at expected rev={cur_rev}, store rev={}",
+                            conflict.current_revision
+                        )));
+                    }
                     // Epoch advanced before any envelope existed; adopt new epoch and retry.
                     cur_epoch = conflict.current_epoch;
-                    cur_rev = conflict.current_revision;
+                    cur_rev = 0;
                     rebased = true;
                     continue;
                 };
+                validate_fetched_envelope(namespace, cur_epoch, cur_rev, &conflict, &remote_env)?;
                 let remote_payload = open_envelope(keyring, &remote_env)?;
+                let next_epoch = conflict.current_epoch.max(remote_env.epoch);
+                let next_rev = remote_env.revision;
                 let remote_head = SyncHead {
                     namespace: remote_env.namespace.clone(),
-                    epoch: conflict.current_epoch,
-                    revision: conflict.current_revision,
+                    epoch: next_epoch,
+                    revision: next_rev,
                     holder_node_id: conflict.current_holder_node_id.clone(),
                     payload_sha256: Some(remote_env.payload_sha256.clone()),
                 };
@@ -894,8 +928,8 @@ pub fn sync_with_rebase(
                     RebaseMergeResult::Clean(merged) => {
                         cur_base = remote_payload;
                         cur_local = merged;
-                        cur_epoch = conflict.current_epoch;
-                        cur_rev = conflict.current_revision;
+                        cur_epoch = next_epoch;
+                        cur_rev = next_rev;
                         rebased = true;
                     }
                     RebaseMergeResult::Conflict {
@@ -971,39 +1005,78 @@ fn is_valid_sha256_hex(input: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-/// Generate a 96-bit nonce from OS entropy (via `/dev/urandom` on Unix, or HKDF-like mix fallback
-/// using `std::collections::hash_map::RandomState` on non-Unix platforms).
+/// Validate that a `409 CAS` conflict represents strict forward progress by the store
+/// relative to the caller's `(cur_epoch, cur_rev)`.
+///
+/// Fails closed if the store is behind the caller (which would otherwise risk rolling back
+/// committed revisions or silently dropping local mutations) or if the namespace mismatches.
+fn validate_conflict_progress(
+    namespace: &str,
+    cur_epoch: u64,
+    cur_rev: u64,
+    conflict: &CasConflict,
+) -> Result<()> {
+    if conflict.namespace != namespace {
+        return Err(Error::Store(format!(
+            "CAS conflict namespace mismatch: expected '{namespace}', got '{}'",
+            conflict.namespace
+        )));
+    }
+    if conflict.current_epoch < cur_epoch || conflict.current_revision < cur_rev {
+        return Err(Error::Store(format!(
+            "CAS store is behind caller for namespace '{namespace}': caller at epoch={cur_epoch} rev={cur_rev}, store at epoch={} rev={} (refusing to drop mutations or roll back state)",
+            conflict.current_epoch, conflict.current_revision
+        )));
+    }
+    if conflict.current_epoch == cur_epoch && conflict.current_revision == cur_rev {
+        return Err(Error::Store(format!(
+            "CAS store reported conflict for namespace '{namespace}' without advancing epoch={cur_epoch} rev={cur_rev}"
+        )));
+    }
+    Ok(())
+}
+
+/// Enforce strict namespace match and monotone `(epoch, revision)` invariants on an envelope
+/// fetched from the store during rebase, preventing cross-namespace or stale-envelope replay.
+fn validate_fetched_envelope(
+    namespace: &str,
+    cur_epoch: u64,
+    cur_rev: u64,
+    conflict: &CasConflict,
+    remote_env: &EncryptedSyncEnvelope,
+) -> Result<()> {
+    if remote_env.namespace != namespace {
+        return Err(Error::Store(format!(
+            "replayed envelope namespace mismatch during rebase: expected '{namespace}', got '{}'",
+            remote_env.namespace
+        )));
+    }
+    if remote_env.epoch < cur_epoch {
+        return Err(Error::Store(format!(
+            "replayed envelope epoch {} is behind caller epoch {cur_epoch} for namespace '{namespace}'",
+            remote_env.epoch
+        )));
+    }
+    if remote_env.revision < cur_rev || remote_env.revision < conflict.current_revision {
+        return Err(Error::Store(format!(
+            "replayed envelope revision {} is behind expected rev={cur_rev} / conflict rev={} for namespace '{namespace}'",
+            remote_env.revision, conflict.current_revision
+        )));
+    }
+    Ok(())
+}
+
+/// Generate a 96-bit nonce from the platform's cryptographic OS RNG (`OsRng` / `getrandom`)
+/// on all platforms.
 fn generate_nonce() -> Result<[u8; SYNC_NONCE_BYTES]> {
+    use chacha20poly1305::aead::OsRng;
+    use chacha20poly1305::aead::rand_core::RngCore as _;
+
     let mut nonce = [0u8; SYNC_NONCE_BYTES];
-    #[cfg(unix)]
-    {
-        use std::io::Read as _;
-        let mut urandom = fs::File::open("/dev/urandom").map_err(|source| Error::Io {
-            path: PathBuf::from("/dev/urandom"),
-            source,
-        })?;
-        urandom.read_exact(&mut nonce).map_err(|source| Error::Io {
-            path: PathBuf::from("/dev/urandom"),
-            source,
-        })?;
-    }
-    #[cfg(not(unix))]
-    {
-        use std::collections::hash_map::RandomState;
-        use std::hash::{BuildHasher, Hasher};
-        use std::time::{SystemTime, UNIX_EPOCH};
-        let mut h = RandomState::new().build_hasher();
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        h.write_u128(nanos);
-        let first = h.finish().to_le_bytes();
-        let mut h2 = RandomState::new().build_hasher();
-        h2.write_u64(u64::from_le_bytes(first));
-        let second = h2.finish().to_le_bytes();
-        nonce[..8].copy_from_slice(&first);
-        nonce[8..12].copy_from_slice(&second[..4]);
-    }
+    OsRng.try_fill_bytes(&mut nonce).map_err(|err| {
+        Error::Store(format!(
+            "OS cryptographic RNG failed to generate AEAD nonce: {err}"
+        ))
+    })?;
     Ok(nonce)
 }

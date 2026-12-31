@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/ergondev/agent-dots/schemas/encrypted-sync-v1.schema.json",
   "title": "EncryptedSyncEnvelopeV1",
-  "description": "Canonical JSON Schema Draft 2020-12 contract for encrypted-sync-v1 AEAD envelopes with epoch/revision CAS fencing.",
+  "description": "Canonical JSON Schema Draft 2020-12 contract for encrypted-sync-v1 AEAD envelopes with epoch/revision CAS fencing. Canonical length-prefixed AEAD AAD binds (schema_version, namespace, node_id, epoch, revision, parent_revision, key_id).",
   "$ref": "#/$defs/EncryptedSyncEnvelope",
   "$defs": {
     "NonEmptyString": {
