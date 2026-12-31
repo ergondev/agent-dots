@@ -24,7 +24,10 @@ use crate::secrets::{
 use crate::store::{
     ConfigStore, StoreOrchestrator, StoreSyncResult, sanitize_url_userinfo, validate_store_rel_path,
 };
-use crate::sync::{REDACTED_SECRET_DIFF_SUMMARY, collect_planned_files_with_scope};
+use crate::sync::{
+    CasSyncStore, EncryptedSyncEnvelope, LocalCasSyncStore, REDACTED_SECRET_DIFF_SUMMARY,
+    collect_planned_files_with_scope, validate_namespace,
+};
 
 /// Allowed file extensions for `dots_add_memory`.
 const MEMORY_ALLOWED_EXTENSIONS: &[&str] = &["md", "markdown"];
@@ -162,6 +165,26 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
                 "additionalProperties": false
             }),
         },
+        ToolDefinition {
+            name: "dots_cas_sync",
+            description: "Read, push, or fence encrypted-sync-v1 envelopes using 409 CAS fencing.",
+            input_schema: json!({
+                "type": "object",
+                "required": ["action", "namespace"],
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["head", "fetch", "push", "advance_epoch"]
+                    },
+                    "namespace": { "type": "string" },
+                    "envelope": { "type": "object" },
+                    "expected_epoch": { "type": "integer", "minimum": 0 },
+                    "expected_revision": { "type": "integer", "minimum": 0 },
+                    "holder_node_id": { "type": "string" }
+                },
+                "additionalProperties": false
+            }),
+        },
     ]
 }
 
@@ -187,6 +210,7 @@ pub struct ToolContext {
     pub store_locks: BTreeMap<String, Mutex<()>>,
     pub client: DotsClient,
     pub orchestrator: StoreOrchestrator,
+    pub cas_sync_store: LocalCasSyncStore,
 }
 
 /// Error raised when extracting tool arguments or evaluating tool preconditions.
@@ -332,6 +356,30 @@ struct SyncStoresParams {
     message: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum CasSyncAction {
+    Head,
+    Fetch,
+    Push,
+    AdvanceEpoch,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CasSyncParams {
+    action: CasSyncAction,
+    namespace: String,
+    #[serde(default)]
+    envelope: Option<EncryptedSyncEnvelope>,
+    #[serde(default)]
+    expected_epoch: Option<u64>,
+    #[serde(default)]
+    expected_revision: Option<u64>,
+    #[serde(default)]
+    holder_node_id: Option<String>,
+}
+
 /// Strictly validated tool arguments parsed from JSON-RPC `tools/call`.
 #[derive(Debug)]
 pub struct ParsedToolCall {
@@ -364,6 +412,7 @@ enum ParsedToolKind {
     AddMemory(LayerWriteParams),
     UpdateRule(LayerWriteParams),
     SyncStores(SyncStoresParams),
+    CasSync(CasSyncParams),
 }
 
 fn require_non_empty(value: &str, field: &str) -> std::result::Result<String, ToolError> {
@@ -490,6 +539,57 @@ pub fn parse_tool_call(tool: &str, args: &Value) -> std::result::Result<ParsedTo
                 requires_per_item_acl: per_item,
             })
         }
+        "dots_cas_sync" => {
+            let mut params: CasSyncParams = deserialize_params(args)?;
+            params.namespace = require_non_empty(&params.namespace, "namespace")?;
+            validate_namespace(&params.namespace)
+                .map_err(|err| ToolError::InvalidParams(err.to_string()))?;
+            match params.action {
+                CasSyncAction::Head | CasSyncAction::Fetch => {}
+                CasSyncAction::Push => {
+                    let Some(env) = params.envelope.as_ref() else {
+                        return Err(ToolError::InvalidParams(
+                            "action 'push' requires field 'envelope'".into(),
+                        ));
+                    };
+                    if env.namespace != params.namespace {
+                        return Err(ToolError::InvalidParams(format!(
+                            "envelope namespace '{}' does not match target namespace '{}'",
+                            env.namespace, params.namespace
+                        )));
+                    }
+                    if params.expected_epoch.is_none() {
+                        return Err(ToolError::InvalidParams(
+                            "action 'push' requires field 'expected_epoch'".into(),
+                        ));
+                    }
+                    if params.expected_revision.is_none() {
+                        return Err(ToolError::InvalidParams(
+                            "action 'push' requires field 'expected_revision'".into(),
+                        ));
+                    }
+                }
+                CasSyncAction::AdvanceEpoch => {
+                    let raw_holder = params.holder_node_id.as_deref().ok_or_else(|| {
+                        ToolError::InvalidParams(
+                            "action 'advance_epoch' requires field 'holder_node_id'".into(),
+                        )
+                    })?;
+                    params.holder_node_id = Some(require_non_empty(raw_holder, "holder_node_id")?);
+                    if params.expected_epoch.is_none() {
+                        return Err(ToolError::InvalidParams(
+                            "action 'advance_epoch' requires field 'expected_epoch'".into(),
+                        ));
+                    }
+                }
+            }
+            let target = format!("namespace:{}", params.namespace);
+            Ok(ParsedToolCall {
+                kind: ParsedToolKind::CasSync(params),
+                target,
+                requires_per_item_acl: false,
+            })
+        }
         other => Err(ToolError::UnknownTool(format!("unknown tool '{other}'"))),
     }
 }
@@ -518,6 +618,7 @@ pub fn execute_parsed_tool(
             handle_layer_write(ctx, principal, params, "rule", RULE_ALLOWED_EXTENSIONS)?
         }
         ParsedToolKind::SyncStores(params) => handle_sync_stores(ctx, acl, principal, params)?,
+        ParsedToolKind::CasSync(params) => handle_cas_sync(ctx, params)?,
     };
 
     let text = serde_json::to_string_pretty(&payload)
@@ -1092,6 +1193,74 @@ fn handle_sync_stores(
         "pulled": pulled,
         "pushed": pushed,
     }))
+}
+
+fn handle_cas_sync(
+    ctx: &ToolContext,
+    params: CasSyncParams,
+) -> std::result::Result<Value, ToolError> {
+    match params.action {
+        CasSyncAction::Head => {
+            let head = ctx
+                .cas_sync_store
+                .head(&params.namespace)
+                .map_err(map_error)?;
+            Ok(json!({
+                "namespace": params.namespace,
+                "head": head,
+            }))
+        }
+        CasSyncAction::Fetch => {
+            let head = ctx
+                .cas_sync_store
+                .head(&params.namespace)
+                .map_err(map_error)?;
+            let envelope = ctx
+                .cas_sync_store
+                .fetch_envelope(&params.namespace)
+                .map_err(map_error)?;
+            Ok(json!({
+                "namespace": params.namespace,
+                "head": head,
+                "envelope": envelope,
+            }))
+        }
+        CasSyncAction::Push => {
+            let envelope = params
+                .envelope
+                .ok_or_else(|| ToolError::InvalidParams("missing 'envelope'".into()))?;
+            let expected_epoch = params
+                .expected_epoch
+                .ok_or_else(|| ToolError::InvalidParams("missing 'expected_epoch'".into()))?;
+            let expected_revision = params
+                .expected_revision
+                .ok_or_else(|| ToolError::InvalidParams("missing 'expected_revision'".into()))?;
+            let head = ctx
+                .cas_sync_store
+                .compare_and_swap(&envelope, expected_epoch, expected_revision)
+                .map_err(map_error)?;
+            Ok(json!({
+                "namespace": params.namespace,
+                "head": head,
+            }))
+        }
+        CasSyncAction::AdvanceEpoch => {
+            let holder = params
+                .holder_node_id
+                .ok_or_else(|| ToolError::InvalidParams("missing 'holder_node_id'".into()))?;
+            let expected_epoch = params
+                .expected_epoch
+                .ok_or_else(|| ToolError::InvalidParams("missing 'expected_epoch'".into()))?;
+            let head = ctx
+                .cas_sync_store
+                .advance_epoch(&params.namespace, &holder, expected_epoch)
+                .map_err(map_error)?;
+            Ok(json!({
+                "namespace": params.namespace,
+                "head": head,
+            }))
+        }
+    }
 }
 
 fn map_error(err: Error) -> ToolError {
